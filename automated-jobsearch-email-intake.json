@@ -1,0 +1,1073 @@
+{
+  "name": "Automated Jobsearch - email intake",
+  "nodes": [
+    {
+      "parameters": {
+        "mailbox": "LinkedIn/LinkedIn Alerts",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]",
+          "forceReconnect": 60
+        }
+      },
+      "id": "1687012b-9e48-44f3-b914-958374931781",
+      "name": "LinkedIn alerts (IMAP)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        80,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code node — mode: \"Run Once for All Items\"\n// Input: items from Email Trigger (IMAP), Format \"Simple\" (fields: textHtml, textPlain, subject, date, metadata, attributes)\n// Output: one item per job listing found in the LinkedIn alert emails.\n\n// Named HTML entities likely in job cards (incl. French accents for Quebec employers).\nconst ENTITIES = {\n  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", middot: '·',\n  ndash: '–', mdash: '—', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', hellip: '…', bull: '•',\n  eacute: 'é', egrave: 'è', ecirc: 'ê', euml: 'ë', agrave: 'à', acirc: 'â', ccedil: 'ç',\n  icirc: 'î', iuml: 'ï', ocirc: 'ô', ugrave: 'ù', ucirc: 'û', uuml: 'ü',\n  Eacute: 'É', Egrave: 'È', Agrave: 'À', Ccedil: 'Ç', Ocirc: 'Ô',\n};\n\nconst decode = (s) => s\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, name) => (name in ENTITIES ? ENTITIES[name] : m))\n  .replace(/\\u00a0/g, ' ')\n  .replace(/[\\u200b-\\u200d\\u034f\\ufeff]/g, '')\n  .replace(/\\s+/g, ' ')\n  .trim();\n\nconst ARRANGEMENT = /\\s*\\((Remote|Hybrid|On-site)\\)\\s*$/i;\n\nconst out = [];\nconst seen = new Set(); // the same job often appears in more than one alert email\n\nfor (const item of $input.all()) {\n  const e = item.json;\n  const html = e.textHtml || '';\n  const meta = e.metadata || {};\n  const searchMatch = (e.textPlain || '').match(/Your job alert for (.+?)\\s*$/m);\n  const emailInfo = {\n    alert_search: searchMatch ? searchMatch[1].trim()\n      : /^New jobs similar to /i.test(e.subject || '') ? (e.subject || '').trim()\n      : ((e.textPlain || '').trim().split('\\n')[0] || '').trim(),\n    email_subject: e.subject || '',\n    email_date: e.date || '',\n    email_message_id: meta['message-id'] || '',\n  };\n\n  // Job titles are bold \"text-md\" elements. In job-alert emails the title is itself a link to\n  // /jobs/view/<id>; in \"Jobs you might be interested in\" emails it is a <div> inside a card-wide\n  // link. So take the id from the title's own link, or else from the nearest link before it.\n  const jobLinks = [...html.matchAll(/<a\\b[^>]*\\/jobs\\/view\\/(\\d+)[^>]*>/g)].map((m) => ({ id: m[1], at: m.index }));\n  const titles = [];\n  // \"Jobs similar to ...\" (viewed-job) emails use plain blue \"text-md\" title links without font-bold.\n  for (const m of html.matchAll(/<(a|div)\\b([^>]*class=\"[^\"]*\\btext-md\\b[^\"]*\"[^>]*)>/g)) {\n    const attrs = m[2];\n    const own = attrs.match(/\\/jobs\\/view\\/(\\d+)/);\n    const cls = (attrs.match(/class=\"([^\"]*)\"/) || [])[1] || '';\n    if (!/\\bfont-bold\\b/.test(cls) && !(m[1] === 'a' && own)) continue;\n    const prev = jobLinks.filter((l) => l.at < m.index).pop();\n    const id = own ? own[1] : prev && prev.id;\n    if (!id) continue;\n    const textStart = m.index + m[0].length;\n    const close = html.indexOf(`</${m[1]}>`, textStart);\n    const text = decode(html.slice(textStart, close));\n    if (!text) continue;\n    titles.push({ id, title: text, start: m.index, end: close + m[1].length + 3 });\n  }\n\n  // The last card ends where the footer links begin.\n  const lastCardEnd = titles.length\n    ? (() => { const i = html.indexOf('/jobs/search-results', titles[titles.length - 1].end); return i > -1 ? i : html.length; })()\n    : html.length;\n\n  titles.forEach((t, i) => {\n    if (seen.has(t.id)) return;\n    seen.add(t.id);\n    const segEnd = i + 1 < titles.length ? titles[i + 1].start : lastCardEnd;\n    const segment = html.slice(t.end, segEnd);\n    const blocks = [...segment.matchAll(/<p\\b[^>]*>([\\s\\S]*?)<\\/p>/g)]\n      .map((m) => decode(m[1]))\n      .filter(Boolean);\n\n    const companyLine = blocks.shift() || '';\n    const sep = companyLine.indexOf(' · ');\n    const company = sep > -1 ? companyLine.slice(0, sep).trim() : companyLine;\n    let location = sep > -1 ? companyLine.slice(sep + 3).trim() : '';\n    let arrangement = '';\n    const arr = location.match(ARRANGEMENT);\n    if (arr) {\n      arrangement = arr[1];\n      location = location.replace(ARRANGEMENT, '').trim();\n    }\n    const salary = blocks.find((b) => /\\$|salary/i.test(b)) || '';\n    const flags = blocks.filter((b) => b !== salary);\n\n    out.push({\n      json: {\n        source: 'linkedin',\n        job_id: `linkedin-${t.id}`,\n        url: `https://www.linkedin.com/jobs/view/${t.id}/`,\n        title: t.title,\n        company,\n        location,\n        arrangement,   // Remote / Hybrid / On-site, or blank if the alert didn't say\n        salary,\n        flags: flags.join('; '),\n        ...emailInfo,\n        status: 'new',\n      },\n    });\n  });\n\n  // Surface emails that produced no jobs (LinkedIn template change, wrong email type, etc.)\n  if (titles.length === 0) {\n    out.push({ json: { source: 'linkedin', parse_error: 'No job cards found in email', ...emailInfo } });\n  }\n}\n\nreturn out;"
+      },
+      "id": "9233e6a4-0ff7-40ff-81d1-36269688d10f",
+      "name": "Parse alert emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        304,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Drops jobs that are already in the sheet, so the same job arriving in a later\n// alert email isn't added twice. The \"All IDs\" tab lists every job ID from every\n// job tab (a formula in its cell A2); \"Read all job IDs\" reads that tab.\n// The new jobs come from whichever parser ran this time.\n\n// Names of the parser nodes. If you rename a parser, add its new name here.\nconst PARSERS = ['Parse alert emails', 'Parse Indeed email alerts', 'Parse Indeed emails', 'Code in JavaScript', 'Fetch Himalayas jobs', 'Parse Workopolis emails', 'Parse Monster emails', 'Parse CBC career emails'];\nconst SHEET_READS = ['Read all job IDs'];\n\n// true if a node with this name exists and ran in this execution\nconst ran = (name) => { try { return $(name).isExecuted; } catch (e) { return false; } };\nconst nodeItems = (name) => (ran(name) ? $(name).all() : []);\n\n// Job IDs already in the sheet\nconst seen = new Set();\nfor (const name of SHEET_READS) {\n  if (!ran(name)) throw new Error(`The node \"${name}\" didn't run. It must come right before this one.`);\n  for (const r of $(name).all()) if (r.json.job_id) seen.add(String(r.json.job_id).trim());\n}\n// Backup: IDs remembered from earlier active runs (covers rows deleted from the sheet)\nfor (const id of $getWorkflowStaticData('global').seenJobs || []) seen.add(id);\n\n// New jobs from the parser that ran\nif (!PARSERS.some(ran)) throw new Error('No parser output found. Add your parser node name to PARSERS at the top of this code.');\nconst parsed = PARSERS.flatMap(nodeItems);\n\nreturn parsed\n  .filter((item) => item.json.parse_error || !seen.has(item.json.job_id))\n  .map((item) => ({ json: item.json }));\n"
+      },
+      "id": "730cf710-075a-4311-9b0e-6a4319826e6e",
+      "name": "Skip jobs already seen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Stage 1: free keyword pass on title + company. Clear-cut rejects only; anything unclear goes on.\nconst RULES = [\n  [/\\bSDET\\b|software development engineer in test/i, 'SDET role'],\n  [/\\b(HACCP|GMP|food safety|manufacturing|welding|construction|pharmaceutical|medical device|clinical)\\b/i, 'Non-software QA'],\n];\n\nreturn $input.all().map((item) => {\n  const j = item.json;\n  if (j.parse_error) return { json: { ...j, reject_reason: `Parse error: ${j.parse_error}` } };\n  const text = `${j.title} ${j.company}`;\n  const hit = RULES.find(([re]) => re.test(text));\n  // A parser may already have rejected the job (for example, a closed posting)\n  if (j.reject_reason) return { json: j };\n  return { json: { ...j, reject_reason: hit ? `Stage 1: ${hit[1]}` : '' } };\n});\n"
+      },
+      "id": "4f59641c-7584-443a-9e1c-196d1b26a1cf",
+      "name": "Stage 1 keyword filter",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        848,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Geocodes each job's location with OpenStreetMap Nominatim and measures straight-line distance\n// from home. Results are cached so each place is looked up once (max 1 request/second).\nconst HOME = { lat: 45.311, lon: -74.637 };          // Alexandria, ON\nconst MAX_KM = 150;\nconst USER_AGENT = 'AutomatedJobsearch/1.0 (personal job search tool)';\n\nconst memory = $getWorkflowStaticData('global');\nmemory.geocache = memory.geocache || {};\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\n\nconst km = (a, b) => {\n  const rad = (d) => (d * Math.PI) / 180;\n  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2\n    + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;\n  return 2 * 6371 * Math.asin(Math.sqrt(h));\n};\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const res = { distance_km: '', in_range: null, country_code: '', location_note: '' };\n  if (!j.reject_reason && j.location) {\n    const key = j.location.toLowerCase();\n    if (!(key in memory.geocache)) {\n      try {\n        await sleep(1100);\n        const hits = await this.helpers.httpRequest({\n          url: 'https://nominatim.openstreetmap.org/search',\n          qs: { q: j.location, format: 'jsonv2', limit: 1, addressdetails: 1 },\n          headers: { 'User-Agent': USER_AGENT },\n          json: true,\n        });\n        const h = hits && hits[0];\n        memory.geocache[key] = h\n          ? { lat: +h.lat, lon: +h.lon, country: (h.address && h.address.country_code) || '', level: h.addresstype || h.type || '' }\n          : null;\n      } catch (e) {\n        res.location_note = `Geocoding failed: ${e.message}`;\n      }\n    }\n    const g = memory.geocache[key];\n    if (g) {\n      res.country_code = g.country;\n      if (['country', 'state', 'province', 'region'].includes(g.level)) {\n        res.location_note = 'Location too broad to measure';\n      } else {\n        const d = Math.round(km(HOME, g));\n        res.distance_km = d;\n        res.in_range = d <= MAX_KM || (/\\bkingston\\b/i.test(j.location) && /\\b(ON|Ontario)\\b/.test(j.location));\n      }\n    } else if (!res.location_note && key in memory.geocache) {\n      res.location_note = 'Location not found';\n    }\n  }\n  out.push({ json: { ...j, ...res } });\n}\nreturn out;\n"
+      },
+      "id": "eaf49b3c-f972-4714-b6da-4d03e39136b7",
+      "name": "Location and distance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1072,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fetches the public (logged-out) LinkedIn job description for jobs still in the running.\n// Jobs that already carry a description (Himalayas, CBC emails) pass straight through.\n// No account involved. Spaced out to keep request volume low.\nconst DELAY_MS = 3000;\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst ENT = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", middot: '·', ndash: '–', mdash: '—',\n  rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”', hellip: '…', bull: '•', eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç' };\n\nconst toText = (html) => html\n  .replace(/<br\\s*\\/?>/gi, '\\n')\n  .replace(/<li[^>]*>/gi, '\\n- ')\n  .replace(/<\\/(p|li|ul|ol|h\\d|div)>/gi, '\\n')\n  .replace(/<[^>]+>/g, '')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, n) => (n in ENT ? ENT[n] : m))\n  .replace(/[ \\t ]+/g, ' ')\n  .replace(/\\n\\s*\\n\\s*\\n+/g, '\\n\\n')\n  .trim();\n\nconst out = [];\nlet first = true;\nfor (const item of $input.all()) {\n  const j = item.json;\n  let description = j.description || '';   // Himalayas jobs arrive with their description\n  let description_note = j.description_note || '';   // a parser may explain why it has no description\n  if (description) {\n    // nothing to fetch\n  } else if (!j.reject_reason && j.source === 'indeed') {\n    description_note = 'Indeed posting: read it in the browser before tailoring';\n  } else if (!j.reject_reason && j.source === 'workopolis') {\n    description_note = 'Workopolis posting: read it in the browser before tailoring';\n  } else if (!j.reject_reason && j.source === 'monster') {\n    description_note = 'Monster posting: read it in the browser before tailoring';\n  } else if (!j.reject_reason && j.job_id && j.job_id.startsWith('linkedin-')) {\n    if (!first) await sleep(DELAY_MS);\n    first = false;\n    const num = j.job_id.replace('linkedin-', '');\n    try {\n      const html = await this.helpers.httpRequest({\n        url: `https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/${num}`,\n        headers: {\n          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',\n          'Accept-Language': 'en-CA,en;q=0.9',\n        },\n        json: false,\n      });\n      const m = String(html).match(/class=\"show-more-less-html__markup[^\"]*\"[^>]*>([\\s\\S]*?)<\\/div>/);\n      description = m ? toText(m[1]) : '';\n      if (!description) description_note = 'Description not found on page';\n    } catch (e) {\n      description_note = `Description fetch failed: ${e.message}`;\n    }\n  }\n  out.push({ json: { ...j, description, description_note } });\n}\nreturn out;\n"
+      },
+      "id": "98839c35-6ffb-4c88-b501-6db85d80b2d9",
+      "name": "Fetch job description",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1296,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Stage 2: the local model answers fixed questions. It does not make the keep/reject decision.\nconst OLLAMA_URL = 'http://YOUR_IP_HERE:11434';   // change if Ollama runs elsewhere\nconst MODEL = 'qwen3:8b';                          // run `ollama pull qwen3:8b` on the Ollama host first\n\nconst SCHEMA = {\n  type: 'object',\n  properties: {\n    main_work: { type: 'string' },\n    software_job: { type: 'string', enum: ['yes', 'no'] },\n    role_type: { type: 'string', enum: ['software_games_qa', 'banking_insurance_software_qa', 'government_it', 'junior_developer', 'ai_training', 'other'] },\n    work_arrangement: { type: 'string', enum: ['on-site', 'hybrid', 'remote', 'unknown'] },\n    remote_country_restriction: { type: 'string' },\n    bilingual_required: { type: 'string', enum: ['yes', 'no', 'unknown'] },\n    salary_min: { type: ['number', 'null'] },\n    salary_max: { type: ['number', 'null'] },\n    salary_period: { type: 'string', enum: ['year', 'hour', 'unknown'] },\n  },\n  required: ['main_work', 'software_job', 'role_type', 'work_arrangement', 'remote_country_restriction', 'bilingual_required', 'salary_min', 'salary_max', 'salary_period'],\n};\n\nconst SYSTEM = `You read job postings and answer questions about them. Use only what the posting says. If something is not stated, answer \"unknown\" (or null for numbers).\n\nmain_work: one short sentence saying what this person mainly builds, tests, checks or manages. Name the thing itself (for example: a web app, mobile games, banking software, an EHR system, aircraft parts, pipe manufacturing, construction sites, a quality management system). Only if the job description says \"(not available)\", answer \"not stated\" and do not guess from these examples. Answer this before anything else.\n\nsoftware_job: \"yes\" if the main work is building, testing, releasing or supporting software, apps, websites, games, data systems or IT systems, or rating, reviewing, testing, labelling or writing for AI models (AI training and evaluation work). Titles like QA Analyst, QA Engineer, Quality Analyst, Tester or Test Lead are software jobs when the posting talks about applications, test cases, defects or bugs, regression testing, APIs, Jira or similar tools, or the software development life cycle, whatever industry the employer is in. A roofing, insurance or healthcare company can hire a software tester.\nAnswer \"no\" only when the thing being built, tested or checked is physical or regulatory rather than software: construction, civil engineering, infrastructure, manufacturing, food, pharmaceuticals, medical devices, aerospace or electronics hardware, ISO 9001 quality management systems, inspections, supplier or contractor audits, financial control testing, or physical testing. Also \"no\" for operations, logistics, sales, security systems installation and general management.\nIf there is no description and the title alone could be either, answer \"yes\" so a person can check it. If main_work is \"not stated\", always answer \"yes\".\n\nrole_type (if software_job is \"no\", always answer \"other\"):\n- software_games_qa: testing or quality assurance of software or video games, at any level from analyst to director\n- banking_insurance_software_qa: testing or quality assurance of software at a bank, insurer or financial company\n- government_it: an IT role (software, systems, data or infrastructure) where the employer is a government department, agency or other public-sector body. Private companies are never government_it.\n- junior_developer: entry-level or junior software developer\n- ai_training: AI training or evaluation work, often contract or hourly: rating or comparing AI responses, reviewing against rubrics, annotation or labelling, red-teaming or safety testing, writing prompts or answers for models, testing AI agents. Use this only when the work needs no specialist credential or background such as a law or medical licence, robotics or lab experience, voice acting, or years running a specific kind of business; otherwise answer \"other\".\n- other: anything else\n\nremote_country_restriction: if a remote job requires living in or being authorized to work in specific countries or a region (for example \"United States\", \"Europe\", \"Latin America\"), name them all as written; otherwise \"none\" or \"unknown\".\nbilingual_required: \"yes\" only if French (or another second language) is required, not just an asset.\nsalary: numbers only, as written in full (write 85000, not 85 or 85k), no currency symbols.`;\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  let model = {};\n  let model_note = '';\n  if (!j.reject_reason) {\n    const user = [\n      `Title: ${j.title}`,\n      `Company: ${j.company}`,\n      `Location: ${j.location}`,\n      `Work arrangement in listing: ${j.arrangement || 'not stated'}`,\n      `Salary in listing: ${j.salary || 'not stated'}`,\n      '',\n      'Job description:',\n      (j.description || '(not available)').slice(0, 12000),\n    ].join('\\n');\n    try {\n      const res = await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${OLLAMA_URL}/api/chat`,\n        body: {\n          model: MODEL,\n          stream: false,\n          think: false,\n          format: SCHEMA,\n          options: { temperature: 0, num_ctx: 8192 },\n          messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }],\n        },\n        json: true,\n        timeout: 180000,\n      });\n      model = JSON.parse(res.message.content);\n    } catch (e) {\n      model_note = `Model call failed: ${e.message}`;\n    }\n  }\n  out.push({ json: { ...j, model, model_note } });\n}\nreturn out;"
+      },
+      "id": "5e772d1a-a77e-49b3-8ff3-b6e9a21428d3",
+      "name": "Stage 2 model checklist",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sheets does not turn the long Indeed, Workopolis and Monster addresses into links on its own,\n// so they go in as a link formula with short text.\nconst LINK_TEXT = { indeed: 'Open on Indeed', workopolis: 'Open on Workopolis', monster: 'Open on Monster' };\nconst sheetLink = (j) => {\n  const url = j.url || '';\n  if (!LINK_TEXT[j.source] || !url) return url;\n  return `=HYPERLINK(\"${url.replace(/\"/g, '\"\"')}\",\"${LINK_TEXT[j.source]}\")`;\n};\n\n// Applies the filter rules (see \"Job pipeline filter rules\" doc) and shapes rows for the sheet.\nconst RELOCATION_MIN = 80000;   // bottom of posted range, annual\nconst PER_YEAR = { hour: 2080, week: 52, month: 12, year: 1 };   // hourly at 40 h x 52 weeks\n\nconst memory = $getWorkflowStaticData('global');\nmemory.seenJobs = memory.seenJobs || [];\n\nconst salaryFloor = (j) => {\n  const m = j.model || {};\n  let min = typeof m.salary_min === 'number' ? m.salary_min : null;\n  let period = m.salary_period;\n  if (min === null && j.salary) {\n    const nums = j.salary.replace(/,/g, '').match(/\\d+(\\.\\d+)?\\s*[kK]?/g);\n    if (nums) {\n      min = parseFloat(nums[0]) * (/k/i.test(nums[0]) ? 1000 : 1);\n      period = /hour|hr/i.test(j.salary) ? 'hour' : /week/i.test(j.salary) ? 'week' : /month/i.test(j.salary) ? 'month' : 'year';\n    }\n  }\n  if (min === null) return null;\n  if (period === 'year' && min < 1000) min *= 1000;   // \"80-90 / year\" means $80K-$90K\n  return min * (PER_YEAR[period] || 1);\n};\n\nconst today = new Date().toISOString().slice(0, 10);\nconst out = [];\n\nfor (const item of $input.all()) {\n  const j = item.json;\n  const m = j.model || {};\n  const flags = [];\n  let reject = j.reject_reason || '';\n\n  if (!reject) {\n    const arrangement = (j.arrangement || m.work_arrangement || 'unknown').toLowerCase();\n    const restriction = (m.remote_country_restriction || '').trim();\n    const floor = salaryFloor(j);\n\n    if (j.model_note) flags.push('model check failed');\n    if (j.description_note && !['indeed', 'workopolis', 'monster'].includes(j.source)) flags.push('no description');\n    if (m.software_job === 'no') reject = 'Not a software or IT role';\n    // With no description the model can only guess the role type from the title, so keep the job for a person to check\n    else if (m.role_type === 'other' && !(j.description || '').trim()) flags.push('role unclear: check posting');\n    else if (m.role_type === 'other') reject = 'Role type: other';\n\n    if (!reject) {\n      if (arrangement === 'remote') {\n        // Reject only when the named places leave Canada out (\"Canada, United States\" passes; \"Europe\" doesn't)\n        if (restriction && !/canada|north america|worldwide|anywhere|^none$|^unknown$/i.test(restriction)) reject = `Remote, restricted to ${restriction}`;\n        else if (j.country_code && j.country_code !== 'ca') flags.push('outside Canada');\n      } else if (arrangement === 'hybrid') {\n        if (j.in_range === true) flags.push('hybrid: check terms');\n        else if (j.in_range === false) flags.push('hybrid: outside range');\n        else flags.push('hybrid: location unclear');\n      } else if (arrangement === 'on-site') {\n        if (j.in_range === false) {\n          if (floor !== null && floor >= RELOCATION_MIN) flags.push('relocation');\n          else reject = floor === null ? 'On-site, out of range, no salary' : 'On-site, out of range, salary below $80k';\n        } else if (j.in_range !== true) flags.push('location unclear');\n      } else {\n        flags.push('arrangement unknown');\n        if (j.in_range === false) flags.push('outside range');\n      }\n    }\n    if (!reject && m.bilingual_required === 'yes') flags.push('bilingual');\n  }\n\n  if (j.job_id) memory.seenJobs.push(j.job_id);\n\n  out.push({\n    json: {\n      result: reject ? 'reject' : 'keep',\n      date_found: today,\n      job_id: j.job_id || '',\n      title: j.title || '',\n      company: j.company || '',\n      location: j.location || '',\n      arrangement: j.arrangement || m.work_arrangement || '',\n      distance_km: j.distance_km,\n      flags: flags.join('; '),\n      reason: reject,\n      salary: j.salary || (m.salary_min ? `${m.salary_min}${m.salary_max ? '-' + m.salary_max : ''} / ${m.salary_period}` : ''),\n      role_type: m.role_type || '',\n      bilingual: m.bilingual_required || '',\n      linkedin_tags: j.flags || '',\n      url: sheetLink(j),\n      status: reject ? '' : ((j.description || '').trim() ? 'ready' : 'description needed'),\n      description: (j.description || '').slice(0, 45000),\n      notes: [j.location_note, j.description_note, j.model_note].filter(Boolean).join('; '),\n    },\n  });\n}\n\nmemory.seenJobs = memory.seenJobs.slice(-5000);\nreturn out;"
+      },
+      "id": "546ebda2-c3a4-4ea0-b286-f3149c3c987e",
+      "name": "Apply filter rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1728,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "dcec0f22-90e4-49a2-9cdc-410f6944c2f3",
+              "leftValue": "={{ $json.result }}",
+              "rightValue": "reject",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6583a255-85ea-48ff-abb9-062ab4d9e4ef",
+      "name": "Rejected?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1952,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Rejected",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "6a2869e3-605d-45de-81a0-7c88e40a3bce",
+      "name": "Add to Rejected tab",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2368,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code node — mode: \"Run Once for All Items\"\n// Input: items from the Indeed Email Trigger (IMAP), Format \"Simple\".\n// Output: one item per job listing found in Indeed job-match emails.\n\nconst ENTITIES = {\n  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", middot: '·', shy: '',\n  ndash: '–', mdash: '—', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', hellip: '…', bull: '•',\n  eacute: 'é', egrave: 'è', ecirc: 'ê', euml: 'ë', agrave: 'à', acirc: 'â', ccedil: 'ç',\n  icirc: 'î', iuml: 'ï', ocirc: 'ô', ugrave: 'ù', ucirc: 'û', uuml: 'ü',\n  Eacute: 'É', Egrave: 'È', Agrave: 'À', Ccedil: 'Ç', Ocirc: 'Ô',\n};\nconst decode = (s) => s\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, name) => (name in ENTITIES ? ENTITIES[name] : m))\n  .replace(/ /g, ' ')\n  .replace(/[​-‍͏ ﻿]/g, '')\n  .replace(/\\s+/g, ' ')\n  .trim();\n\n// Indeed links carry no plain job number, so build a stable ID from title + company + location.\nconst hashId = (s) => {\n  let h = 2166136261;\n  for (const ch of s.toLowerCase().replace(/\\s+/g, ' ')) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }\n  return h.toString(36);\n};\n\nconst ARRANGEMENT_PREFIX = /^(Remote|Hybrid work|Hybrid|On-site|In-person)\\s+in\\s+(.+)$/i;\n\nconst out = [];\nconst seen = new Set();\n\nfor (const item of $input.all()) {\n  const e = item.json;\n  const html = e.textHtml || '';\n  const meta = e.metadata || {};\n  const emailInfo = {\n    alert_search: 'Indeed job match',\n    email_subject: e.subject || '',\n    email_date: e.date || '',\n    email_message_id: meta['message-id'] || '',\n  };\n\n  // Each job title is a link with class \"strong-text-link\" pointing at Indeed's click tracker.\n  const titles = [];\n  for (const m of html.matchAll(/<a\\b([^>]*)>([\\s\\S]*?)<\\/a>/g)) {\n    const attrs = m[1];\n    if (!/strong-text-link/.test(attrs) || !/indeed\\.com\\/(pagead\\/clk|rc\\/clk|viewjob)/.test(attrs)) continue;\n    const href = (attrs.match(/href=\"([^\"]+)\"/) || [])[1] || '';\n    const text = decode(m[2]);\n    if (!text) continue;\n    titles.push({ title: text, href: href.replace(/&amp;/g, '&'), start: m.index, end: m.index + m[0].length });\n  }\n\n  const footerAt = (() => { const i = html.search(/View more jobs|primary-button/); return i > -1 ? i : html.length; })();\n\n  titles.forEach((t, i) => {\n    const segEnd = i + 1 < titles.length ? titles[i + 1].start : footerAt;\n    const blocks = [...html.slice(t.end, segEnd).matchAll(/<p\\b[^>]*>([\\s\\S]*?)<\\/p>/g)]\n      .map((m) => decode(m[1]))\n      .filter(Boolean);\n\n    const company = blocks.shift() || '';\n    let location = blocks.shift() || '';\n    let arrangement = '';\n    if (/^remote$/i.test(location)) { arrangement = 'Remote'; location = ''; }\n    const pre = location.match(ARRANGEMENT_PREFIX);\n    if (pre) {\n      arrangement = /remote/i.test(pre[1]) ? 'Remote' : /hybrid/i.test(pre[1]) ? 'Hybrid' : 'On-site';\n      location = pre[2].trim();\n    }\n    const salary = blocks.find((b) => /\\$/.test(b)) || '';\n    const flags = blocks.filter((b) => b !== salary);\n\n    const id = `indeed-${hashId(`${t.title}|${company}|${location || arrangement}`)}`;\n    if (seen.has(id)) return;\n    seen.add(id);\n\n    out.push({\n      json: {\n        source: 'indeed',\n        job_id: id,\n        url: t.href,\n        title: t.title,\n        company,\n        location,\n        arrangement,\n        salary,\n        flags: flags.join('; '),\n        ...emailInfo,\n        status: 'new',\n      },\n    });\n  });\n\n  if (titles.length === 0) {\n    out.push({ json: { source: 'indeed', parse_error: 'No job cards found in email', ...emailInfo } });\n  }\n}\n\nreturn out;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        304,
+        768
+      ],
+      "id": "4aea8aee-22b2-4e25-9d69-62045ce891e2",
+      "name": "Parse Indeed email alerts"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "b7f0569f-9f33-4f3b-bab9-f2e10781140c",
+              "leftValue": "={{ ($json.description || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6f55ead5-4a18-4d2d-9f63-5ddb446d765e",
+      "name": "Has description?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2176,
+        528
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Ready-for-Review",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "date_found",
+              "displayName": "date_found",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "job_id",
+              "displayName": "job_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "title",
+              "displayName": "title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "location",
+              "displayName": "location",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "arrangement",
+              "displayName": "arrangement",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "distance_km",
+              "displayName": "distance_km",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "flags",
+              "displayName": "flags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "salary",
+              "displayName": "salary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "role_type",
+              "displayName": "role_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "bilingual",
+              "displayName": "bilingual",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "linkedin_tags",
+              "displayName": "linkedin_tags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "url",
+              "displayName": "url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "description",
+              "displayName": "description",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "d657ab8b-8ce8-44f1-8934-ec4f5d06c8a2",
+      "name": "Add to Ready-for-Review tab",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2368,
+        496
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Needs-Input",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "result",
+              "displayName": "result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "date_found",
+              "displayName": "date_found",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "job_id",
+              "displayName": "job_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "title",
+              "displayName": "title",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "company",
+              "displayName": "company",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "location",
+              "displayName": "location",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "arrangement",
+              "displayName": "arrangement",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "distance_km",
+              "displayName": "distance_km",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "flags",
+              "displayName": "flags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "salary",
+              "displayName": "salary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "role_type",
+              "displayName": "role_type",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "bilingual",
+              "displayName": "bilingual",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "linkedin_tags",
+              "displayName": "linkedin_tags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "url",
+              "displayName": "url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "description",
+              "displayName": "description",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "notes",
+              "displayName": "notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "3140fcf7-9ff6-4883-b8f5-847da853b149",
+      "name": "Add to Needs-Input tab",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        2368,
+        704
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "serviceAccount",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_SPREADSHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "All IDs",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "350a8a9c-d1c5-4472-9ad3-1e67e7cfc3b1",
+      "name": "Read all job IDs",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        480,
+        528
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 7
+            }
+          ]
+        }
+      },
+      "id": "4c170fd4-7f94-4666-bc6d-f04349c0cc46",
+      "name": "Every day at 7 am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        64,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pulls recent remote jobs from the Himalayas public jobs API (himalayas.app/docs/remote-jobs-api).\n// Free, no key. Searches with country=CA, which returns jobs open to Canada plus worldwide jobs.\n// Himalayas refreshes its feed every 24 hours, so running once a day is enough.\n// Their terms: apply through applicationLink, and credit Himalayas with a link back (the url column does both).\n\nconst QUERIES = ['QA', 'quality assurance', 'software tester', 'junior developer'];   // edit freely\nconst MAX_AGE_DAYS = 7;      // skip jobs older than this\nconst MAX_PAGES = 5;         // per query, 20 jobs a page\nconst DELAY_MS = 1500;       // between requests\nconst API = 'https://himalayas.app/jobs/api/search';\n\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst ENT = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", rsquo: '’', lsquo: '‘',\n  ldquo: '“', rdquo: '”', ndash: '–', mdash: '—', hellip: '…', bull: '•' };\nconst toText = (html) => String(html || '')\n  .replace(/<br\\s*\\/?>/gi, '\\n')\n  .replace(/<li[^>]*>/gi, '\\n- ')\n  .replace(/<\\/(p|li|ul|ol|h\\d|div)>/gi, '\\n')\n  .replace(/<[^>]+>/g, '')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, n) => (n in ENT ? ENT[n] : m))\n  .replace(/[ \\t ]+/g, ' ')\n  .replace(/\\n\\s*\\n\\s*\\n+/g, '\\n\\n')\n  .trim();\n\n// locationRestrictions has come back both as plain names and as {name, alpha2} objects\nconst countryNames = (list) => (list || []).map((c) => (typeof c === 'string' ? c : c.name || c.alpha2 || '')).filter(Boolean);\n\nconst salaryText = (j) => {\n  if (j.minSalary == null && j.maxSalary == null) return '';\n  const per = /hour/i.test(j.salaryPeriod || '') ? 'hour' : /month/i.test(j.salaryPeriod || '') ? 'month' : 'year';\n  const range = [j.minSalary, j.maxSalary].filter((n) => n != null).join('-');\n  return `${j.currency ? j.currency + ' ' : ''}${range} / ${per}`;\n};\n\nconst jobId = (j) => {\n  const m = String(j.guid || j.applicationLink || '').match(/companies\\/([^/]+)\\/jobs\\/([^/?#]+)/);\n  return m ? `himalayas-${m[1]}--${m[2]}` : `himalayas-${(j.companySlug || 'x')}--${(j.title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;\n};\n\nconst cutoff = Date.now() / 1000 - MAX_AGE_DAYS * 86400;\nconst seen = new Set();\nconst out = [];\nconst errors = [];\nlet firstCall = true;\n\nfor (const q of QUERIES) {\n  for (let page = 1; page <= MAX_PAGES; page++) {\n    if (!firstCall) await sleep(DELAY_MS);\n    firstCall = false;\n    let res;\n    try {\n      res = await this.helpers.httpRequest({\n        url: API,\n        qs: { q, country: 'CA', sort: 'recent', page },\n        headers: { 'User-Agent': 'AutomatedJobsearch/1.0 (personal job search tool)' },\n        json: true,\n        timeout: 30000,\n      });\n    } catch (e) {\n      errors.push(`\"${q}\" page ${page}: ${e.message}`);\n      break;\n    }\n    const jobs = (res && res.jobs) || [];\n    let tooOld = false;\n    for (const j of jobs) {\n      if (j.pubDate && j.pubDate < cutoff) { tooOld = true; continue; }\n      const id = jobId(j);\n      if (seen.has(id)) continue;\n      seen.add(id);\n      const countries = countryNames(j.locationRestrictions);\n      const canada = countries.some((c) => /^(canada|ca)$/i.test(c));\n      const seniority = Array.isArray(j.seniority) ? j.seniority.join('/') : (j.seniority || '');\n      out.push({\n        json: {\n          source: 'himalayas',\n          job_id: id,\n          url: j.applicationLink || j.guid || '',\n          title: j.title || '',\n          company: j.companyName || '',\n          // \"Canada\" when the job is limited to listed countries including Canada; blank when open worldwide\n          location: canada ? 'Canada' : '',\n          arrangement: 'Remote',\n          salary: salaryText(j),\n          flags: ['Source: Himalayas', countries.length ? `Remote in: ${countries.join(', ')}` : 'Remote worldwide',\n            j.employmentType, seniority].filter(Boolean).join('; '),\n          description: toText(j.description),\n          posted: j.pubDate ? new Date(j.pubDate * 1000).toISOString().slice(0, 10) : '',\n          search_term: q,\n          status: 'new',\n        },\n      });\n    }\n    if (tooOld || jobs.length < 20) break;   // sorted newest first, so older pages are all too old\n  }\n}\n\nif (errors.length && !out.length) throw new Error(`Himalayas fetch failed: ${errors.join(' | ')}`);\nreturn out;\n"
+      },
+      "id": "3bfe26eb-72f9-414e-829a-865bdca6d7a7",
+      "name": "Fetch Himalayas jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        288,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "mailbox": "Workopolis/Workopolis Alerts",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]",
+          "forceReconnect": 60
+        }
+      },
+      "id": "c655cce6-15ab-43ef-88b1-02248d17ecab",
+      "name": "Workopolis alerts (IMAP)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        80,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code node, mode \"Run Once for All Items\"\n// Input: items from the Workopolis Email Trigger (IMAP), Format \"Simple\".\n// Output: one item per job in a Workopolis job-alert email.\n// Workopolis runs on Indeed, so job IDs are built the same way as in the Indeed parser\n// (title + company + location). A job that arrives in both alerts is caught as a duplicate.\n\nconst ENTITIES = {\n  nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", middot: '·', shy: '',\n  ndash: '–', mdash: '—', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”',\n  hellip: '…', bull: '•', eacute: 'é', egrave: 'è', ecirc: 'ê', agrave: 'à',\n  acirc: 'â', ccedil: 'ç', ocirc: 'ô', Eacute: 'É',\n};\nconst decodeKeepLines = (s) => s\n  .replace(/<br\\s*\\/?>/gi, '\\n')\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, name) => (name in ENTITIES ? ENTITIES[name] : m))\n  .replace(/ /g, ' ');\nconst oneLine = (s) => decodeKeepLines(s).replace(/\\s+/g, ' ').trim();\n\n// Same hash as the Indeed parser, so IDs match across the two sources\nconst hashId = (s) => {\n  let h = 2166136261;\n  for (const ch of s.toLowerCase().replace(/\\s+/g, ' ')) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }\n  return h.toString(36);\n};\n\nconst out = [];\nconst seen = new Set();\n\nfor (const item of $input.all()) {\n  const e = item.json;\n  const html = e.textHtml || '';\n  const meta = e.metadata || {};\n  const search = (html.match(/job alerts for \"([^\"]+)\"/) || [])[1];\n  const emailInfo = {\n    alert_search: search ? `Workopolis: ${oneLine(search)}` : 'Workopolis job alert',\n    email_subject: e.subject || '',\n    email_date: e.date || '',\n    email_message_id: meta['message-id'] || '',\n  };\n\n  let found = 0;\n  // Each job title is a green 16px link to Indeed's tracker; the next table cell holds \"Company / - Location\".\n  for (const m of html.matchAll(/<a\\b([^>]*)>([\\s\\S]*?)<\\/a>/g)) {\n    const attrs = m[1];\n    if (!/font-size:\\s*16px/.test(attrs) || !/href=\"https:\\/\\/engage\\.indeed\\.com\\//.test(attrs)) continue;\n    const title = oneLine(m[2]);\n    if (!title) continue;\n    const href = ((attrs.match(/href=\"([^\"]+)\"/) || [])[1] || '').replace(/&amp;/g, '&');\n\n    const after = html.slice(m.index + m[0].length);\n    const cell = after.match(/<td\\b[^>]*>([\\s\\S]*?)<\\/td>/);\n    const lines = cell ? decodeKeepLines(cell[1]).split('\\n').map((l) => l.trim()).filter(Boolean) : [];\n    const company = (lines.shift() || '').replace(/\\s+/g, ' ');\n    const rest = lines.map((l) => l.replace(/^-\\s*/, '').trim()).filter(Boolean);\n    const flags = rest.filter((l) => /^sponsored$/i.test(l));\n    let location = rest.filter((l) => !/^sponsored$/i.test(l)).join(', ');\n    let arrangement = '';\n    if (/^remote$/i.test(location)) { arrangement = 'Remote'; location = ''; }\n\n    const id = `indeed-${hashId(`${title}|${company}|${location || arrangement}`)}`;\n    found++;\n    if (seen.has(id)) continue;\n    seen.add(id);\n\n    out.push({\n      json: {\n        source: 'workopolis',\n        job_id: id,\n        url: href,\n        title,\n        company,\n        location,\n        arrangement,\n        salary: '',\n        flags: flags.join('; '),\n        ...emailInfo,\n        status: 'new',\n      },\n    });\n  }\n\n  if (!found) out.push({ json: { source: 'workopolis', parse_error: 'No job cards found in email', ...emailInfo } });\n}\n\nreturn out;\n"
+      },
+      "id": "2b667988-f046-4ff0-babb-d890b31914a1",
+      "name": "Parse Workopolis emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        304,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "mailbox": "Indeed/Indeed Alerts",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]",
+          "forceReconnect": 60
+        }
+      },
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2.2,
+      "position": [
+        80,
+        768
+      ],
+      "id": "cde2fb7d-8cef-4d3c-80d1-1eb17fa43a79",
+      "name": "Indeed Alerts (IMAP)"
+    },
+    {
+      "parameters": {
+        "mailbox": "Monster/Monster Alerts",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]",
+          "forceReconnect": 60
+        }
+      },
+      "id": "2525837d-328a-4471-81e8-2832abb41c2f",
+      "name": "Monster alerts (IMAP)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        64,
+        1136
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code node, mode \"Run Once for All Items\"\n// Input: items from the Monster Email Trigger (IMAP), Format \"Simple\".\n// Output: one item per job card in a Monster job-alert email.\n// Monster's tracking links carry the real posting ID, so job IDs are \"monster-<posting id>\".\n\nconst ENTITIES = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", ndash: '–', mdash: '—',\n  rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”', eacute: 'é', egrave: 'è', agrave: 'à' };\nconst text = (s) => String(s || '')\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, name) => (name in ENTITIES ? ENTITIES[name] : m))\n  .replace(/\\s+/g, ' ')\n  .trim();\n\n// n8n's Code node may not provide Buffer, so fall back to atob (or a plain decoder) when it's missing\nconst base64ToText = (b64) => {\n  const std = b64.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((b64.length + 3) % 4);\n  if (typeof Buffer !== 'undefined') return Buffer.from(std, 'base64').toString('utf8');\n  let bin;\n  if (typeof atob === 'function') bin = atob(std);\n  else {\n    const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n    let bits = 0, val = 0; bin = '';\n    for (const c of std.replace(/=+$/, '')) {\n      val = (val << 6) | abc.indexOf(c); bits += 6;\n      if (bits >= 8) { bits -= 8; bin += String.fromCharCode((val >> bits) & 255); }\n    }\n  }\n  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));\n  if (typeof TextDecoder !== 'undefined') return new TextDecoder().decode(bytes);\n  return decodeURIComponent(Array.from(bytes, (b) => '%' + b.toString(16).padStart(2, '0')).join(''));\n};\n\n// click.mg.monster.com/c/7/<base64 JSON>/<sig>: the JSON's \"u\" field is the real Monster address\nconst decodeClick = (href) => {\n  try {\n    const token = href.split('/c/7/')[1].split('/')[0];\n    const json = JSON.parse(base64ToText(token));\n    return new URL(json.u);\n  } catch (e) {\n    return null;\n  }\n};\n\nconst hashId = (s) => {\n  let h = 2166136261;\n  for (const ch of s.toLowerCase().replace(/\\s+/g, ' ')) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }\n  return h.toString(36);\n};\n\nconst out = [];\nconst seen = new Set();\n\nfor (const item of $input.all()) {\n  const e = item.json;\n  const html = e.textHtml || '';\n  const meta = e.metadata || {};\n  const subjectSearch = (e.subject || '').replace(/^Your job alert for:\\s*/i, '');\n  const emailInfo = {\n    alert_search: `Monster: ${subjectSearch || 'job alert'}`,\n    email_subject: e.subject || '',\n    email_date: e.date || '',\n    email_message_id: meta['message-id'] || '',\n  };\n\n  let found = 0;\n  // Each job title is an 18px link to Monster's click tracker; the next cell holds company and location spans.\n  for (const m of html.matchAll(/<a\\b([^>]*)>([\\s\\S]*?)<\\/a>/g)) {\n    const attrs = m[1];\n    if (!/font-size:\\s*18px/.test(attrs) || !/href=\"https:\\/\\/click\\.mg\\.monster\\.com\\/c\\/7\\//.test(attrs)) continue;\n    const title = text(m[2]);\n    if (!title || /^sign in$/i.test(title) || /<img/i.test(m[2])) continue;\n    const href = ((attrs.match(/href=\"([^\"]+)\"/) || [])[1] || '').replace(/&amp;/g, '&');\n\n    // Company and location spans sit a few rows below the title, before the \"View Job\" button\n    const rest = html.slice(m.index + m[0].length);\n    const stop = rest.search(/View Job<\\/a>|class=\"job-card\"/);\n    const cell = stop > -1 ? rest.slice(0, stop) : rest.slice(0, 3000);\n    const company = text((cell.match(/<span[^>]*class=\"[^\"]*mb5[^\"]*\"[^>]*>([\\s\\S]*?)<\\/span>/) || [])[1]);\n    const placeSpan = text((cell.match(/<span[^>]*color:\\s*#9c9c9c[^>]*>([\\s\\S]*?)<\\/span>/) || [])[1]);\n\n    const target = decodeClick(href);\n    const postingId = target && target.searchParams.get('id');\n    const where = (target && target.searchParams.get('where')) || placeSpan;   // \"Mirabel, Canada\" geocodes better than \"Mirabel\"\n    let url = href;\n    if (target && postingId) {\n      const clean = new URL('https://www.monster.com/jobs/search');\n      clean.searchParams.set('q', target.searchParams.get('q') || title);\n      if (where) clean.searchParams.set('where', where);\n      clean.searchParams.set('id', postingId);\n      url = clean.toString();\n    }\n    let location = where;\n    let arrangement = '';\n    if (/^remote$/i.test(location)) { arrangement = 'Remote'; location = ''; }\n\n    const id = postingId ? `monster-${postingId}` : `monster-${hashId(`${title}|${company}|${location || arrangement}`)}`;\n    found++;\n    if (seen.has(id)) continue;\n    seen.add(id);\n\n    out.push({\n      json: {\n        source: 'monster',\n        job_id: id,\n        url,\n        title,\n        company,\n        location,\n        arrangement,\n        salary: '',\n        flags: '',\n        ...emailInfo,\n        status: 'new',\n      },\n    });\n  }\n\n  if (!found) out.push({ json: { source: 'monster', parse_error: 'No job cards found in email', ...emailInfo } });\n}\n\nreturn out;"
+      },
+      "id": "9acf1472-d1d6-4ddf-ae10-24371639584d",
+      "name": "Parse Monster emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        288,
+        1136
+      ]
+    },
+    {
+      "parameters": {
+        "mailbox": "CBC/CBC Alerts",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]",
+          "forceReconnect": 60
+        }
+      },
+      "id": "3500e3f0-6340-4d43-9752-99e919f7b388",
+      "name": "CBC career emails (IMAP)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        64,
+        1312
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// n8n Code node, mode \"Run Once for All Items\"\n// Input: items from the \"CBC career emails (IMAP)\" trigger, Format \"Simple\".\n// Output: one item per job link in a Canadian Business College career services email.\n//\n// These emails are written by hand, one job per line: \"<link> - <title> - <location>\".\n// The links point to many different career sites, often through tinyurl, so this node\n// follows each link and reads the posting where the site allows it:\n//   - Workday sites (*.myworkdayjobs.com): read through Workday's own job data address\n//   - BambooHR sites (*.bamboohr.com): read through BambooHR's job data address\n//   - any other site: read the standard \"JobPosting\" data block many career sites include\n// A posting that can't be read keeps the title and location from the email and goes to\n// Needs-Input with a note, like the other sources.\n\nconst DEFAULT_PROVINCE = 'ON';   // added to bare city names from the email (\"Stratford\" -> \"Stratford, ON\")\nconst DELAY_MS = 1500;           // pause between postings\nconst UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';\nconst SHORTENERS = /^(tinyurl\\.com|bit\\.ly|lnkd\\.in|ow\\.ly|t\\.co|rebrand\\.ly|shorturl\\.at|cutt\\.ly|is\\.gd|buff\\.ly|tiny\\.cc|rb\\.gy)$/i;\nconst TRACKING = /^(utm_.*|source|src|coref|clickuid|piq_.*|jobsite|idorigine|gh_src|ref|refid|trk.*|lisource)$/i;\nconst SKIP_HOSTS = /(^|\\.)(canadianbusinesscollege\\.com|campuslogin\\.com|cloud\\.microsoft|office\\.com|outlook\\.com)$/i;\n\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst ENT = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", middot: '·', ndash: '–', mdash: '—',\n  rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”', hellip: '…', bull: '•', eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç' };\nconst decodeEntities = (s) => String(s || '')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, n) => (n in ENT ? ENT[n] : m));\nconst text = (s) => decodeEntities(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\\s+/g, ' ').trim();\nconst toText = (html) => {\n  let h = String(html || '');\n  if (/&lt;\\/?[a-z]/i.test(h) && !/<\\/?[a-z][^>]*>/i.test(h)) h = decodeEntities(h);   // HTML sent as escaped text\n  return decodeEntities(h\n    .replace(/<br\\s*\\/?>/gi, '\\n')\n    .replace(/<li[^>]*>/gi, '\\n- ')\n    .replace(/<\\/(p|li|ul|ol|h\\d|div|tr)>/gi, '\\n')\n    .replace(/<[^>]+>/g, ''))\n    .replace(/[ \\t ]+/g, ' ')\n    .replace(/\\n\\s*\\n\\s*\\n+/g, '\\n\\n')\n    .trim();\n};\nconst hashId = (s) => {\n  let h = 2166136261;\n  for (const ch of s.toLowerCase().replace(/\\s+/g, ' ')) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }\n  return h.toString(36);\n};\nconst titleCase = (s) => s.replace(/\\b\\w/g, (c) => c.toUpperCase());\n\n// Same posting, same address: drop tracking parameters, the #fragment and a trailing slash\nconst canonical = (u) => {\n  try {\n    const url = new URL(u);\n    url.hash = '';\n    for (const k of [...url.searchParams.keys()]) if (TRACKING.test(k)) url.searchParams.delete(k);\n    url.hostname = url.hostname.toLowerCase();\n    return url.toString().replace(/\\/(\\?|$)/, '$1');\n  } catch (e) {\n    return u;\n  }\n};\n\nconst request = (helpers, options) => helpers.httpRequest({\n  method: 'GET',\n  headers: { 'User-Agent': UA, 'Accept-Language': 'en-CA,en;q=0.9', ...(options.headers || {}) },\n  timeout: 20000,\n  ...options,\n});\n\n// Follows tinyurl-style links one hop at a time without loading the final page\nconst resolveShortLink = async (helpers, link) => {\n  let current = link;\n  for (let hop = 0; hop < 5; hop++) {\n    let host;\n    try { host = new URL(current).hostname; } catch (e) { return { url: current }; }\n    if (!SHORTENERS.test(host)) return { url: current };\n    try {\n      const res = await request(helpers, { url: current, disableFollowRedirect: true, ignoreHttpStatusErrors: true, returnFullResponse: true, json: false });\n      const loc = res.headers && (res.headers.location || res.headers.Location);\n      if (!loc) return { url: current, note: `Short link did not redirect (status ${res.statusCode})` };\n      current = new URL(loc, current).toString();\n    } catch (e) {\n      return { url: current, note: `Short link lookup failed: ${e.message}` };\n    }\n  }\n  return { url: current };\n};\n\n// Finds the schema.org JobPosting block, which may be nested in @graph or a list\nconst findJobPosting = (html) => {\n  for (const m of String(html).matchAll(/<script[^>]*type=[\"']application\\/ld\\+json[\"'][^>]*>([\\s\\S]*?)<\\/script>/gi)) {\n    let data;\n    try { data = JSON.parse(m[1].trim()); } catch (e) { continue; }\n    const stack = [data];\n    while (stack.length) {\n      const d = stack.pop();\n      if (!d || typeof d !== 'object') continue;\n      if (Array.isArray(d)) { stack.push(...d); continue; }\n      const type = [].concat(d['@type'] || []);\n      if (type.includes('JobPosting')) return d;\n      if (d['@graph']) stack.push(d['@graph']);\n    }\n  }\n  return null;\n};\n\nconst placeOf = (address) => {\n  const a = address || {};\n  return [a.addressLocality, a.addressRegion].filter(Boolean).join(', ');\n};\nconst salaryOf = (base) => {\n  const v = base && (base.value || base);\n  if (!v || typeof v !== 'object') return '';\n  const min = v.minValue ?? v.value;\n  const max = v.maxValue;\n  if (min == null) return '';\n  const unit = String(v.unitText || base.unitText || '').toLowerCase();\n  return `${min}${max != null && max !== min ? '-' + max : ''}${unit ? ' / ' + unit : ''}`;\n};\n\nconst CLOSED = /(job|position|posting|opening|requisition|vacancy)[^.<]{0,60}(has been filled|is no longer (available|open|active|accepting)|has (been )?closed|has expired)|no longer accepting applications/i;\n\nconst readWorkday = async (helpers, url) => {\n  const u = new URL(url);\n  const tenant = u.hostname.split('.')[0];\n  const parts = u.pathname.split('/').filter(Boolean);\n  if (/^[a-z]{2}-[A-Z]{2}$/.test(parts[0])) parts.shift();   // optional language part, e.g. en-US\n  const jobAt = parts.indexOf('job');\n  if (jobAt < 1) return { note: 'Workday address not recognized' };\n  const site = parts[jobAt - 1];\n  const api = `https://${u.hostname}/wday/cxs/${tenant}/${site}/${parts.slice(jobAt).join('/')}`;\n  let data;\n  try {\n    data = await request(helpers, { url: api, headers: { Accept: 'application/json' }, json: true });\n  } catch (e) {\n    return { note: /404/.test(e.message) ? 'Workday posting not found: it may be closed' : `Workday read failed: ${e.message}` };\n  }\n  const p = (data && data.jobPostingInfo) || {};\n  if (!p.jobDescription) return { note: 'Workday posting had no description' };\n  const details = [\n    p.location && `Location: ${[p.location, ...(p.additionalLocations || [])].join('; ')}`,\n    p.remoteType && `Workplace type: ${p.remoteType}`,\n    p.timeType && `Time type: ${p.timeType}`,\n    p.postedOn && `Posted: ${p.postedOn}`,\n  ].filter(Boolean);\n  return {\n    title: p.title,\n    company: (data.hiringOrganization && data.hiringOrganization.name) || '',\n    location: p.location || '',\n    description: [details.join('\\n'), toText(p.jobDescription)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readBamboo = async (helpers, url) => {\n  const u = new URL(url);\n  const id = (u.pathname.match(/\\/careers\\/(\\d+)/) || [])[1];\n  if (!id) return { note: 'BambooHR address not recognized' };\n  let data;\n  try {\n    data = await request(helpers, { url: `https://${u.hostname}/careers/${id}/detail`, headers: { Accept: 'application/json' }, json: true });\n  } catch (e) {\n    return { note: `BambooHR read failed: ${e.message}` };\n  }\n  const p = (data && data.result && data.result.jobOpening) || {};\n  if (!p.description) return { note: 'BambooHR posting had no description' };\n  const place = placeOf({ addressLocality: p.location && p.location.city, addressRegion: p.location && p.location.state });\n  const details = [\n    place && `Location: ${place}`,\n    p.employmentStatusLabel && `Employment type: ${p.employmentStatusLabel}`,\n    p.compensation && `Compensation: ${p.compensation}`,\n  ].filter(Boolean);\n  return {\n    title: p.jobOpeningName,\n    company: titleCase(u.hostname.split('.')[0]),\n    location: place,\n    description: [details.join('\\n'), toText(p.description)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readGeneric = async (helpers, url) => {\n  let html;\n  try {\n    html = await request(helpers, { url, headers: { Accept: 'text/html' }, json: false });\n  } catch (e) {\n    return { note: `Page fetch failed: ${e.message}` };\n  }\n  const jp = findJobPosting(html);\n  if (!jp) {\n    if (CLOSED.test(text(html))) return { closed: true, note: 'Posting appears to be closed or filled' };\n    return { note: 'Career site not readable automatically: read it in the browser' };\n  }\n  const places = [].concat(jp.jobLocation || []).map((l) => placeOf(l && l.address)).filter(Boolean);\n  const remote = [].concat(jp.jobLocationType || []).some((t) => /telecommute/i.test(t));\n  const details = [\n    places.length && `Location: ${places.join('; ')}`,\n    remote && 'Workplace type: remote',\n    jp.employmentType && `Employment type: ${[].concat(jp.employmentType).join(', ')}`,\n    jp.datePosted && `Posted: ${String(jp.datePosted).slice(0, 10)}`,\n    jp.validThrough && `Apply by: ${String(jp.validThrough).slice(0, 10)}`,\n  ].filter(Boolean);\n  return {\n    title: text(jp.title),\n    company: text(jp.hiringOrganization && (jp.hiringOrganization.name || jp.hiringOrganization)),\n    location: places[0] || '',\n    arrangement: remote ? 'Remote' : '',\n    salary: salaryOf(jp.baseSalary),\n    description: [details.join('\\n'), toText(jp.description)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readPosting = (helpers, url) => {\n  let host = '';\n  try { host = new URL(url).hostname; } catch (e) { return { note: 'Link is not a web address' }; }\n  if (/\\.myworkdayjobs\\.com$/i.test(host)) return readWorkday(helpers, url);\n  if (/\\.bamboohr\\.com$/i.test(host)) return readBamboo(helpers, url);\n  return readGeneric(helpers, url);\n};\n\n// \"Mobile Application Tester - Toronto - Hybrid\" -> title, location, arrangement\nconst splitLabel = (label) => {\n  const parts = label.replace(/^[\\s\\-–—]+/, '').split(/\\s+[-–—]\\s+/).map((s) => s.trim()).filter(Boolean);\n  let arrangement = '';\n  const last = (parts[parts.length - 1] || '').toLowerCase();\n  if (parts.length > 1 && /^(hybrid|remote|on-?site|in[- ]office)$/.test(last)) {\n    parts.pop();\n    arrangement = last === 'hybrid' ? 'Hybrid' : last === 'remote' ? 'Remote' : 'On-site';\n  }\n  let location = parts.length > 1 ? parts.pop() : '';\n  if (location && !location.includes(',') && /^[A-Z][A-Za-z.'\\s-]+$/.test(location) && !/\\b(forces|army|navy|canada)\\b/i.test(location)) {\n    location = `${titleCase(location.toLowerCase())}, ${DEFAULT_PROVINCE}`;\n  }\n  return { title: parts.join(' - '), location, arrangement };\n};\n\nconst linesFromEmail = (e) => {\n  const found = [];\n  const html = e.textHtml || '';\n  // HTML version: the link's visible text is the real address (the href is a click tracker)\n  for (const m of html.matchAll(/<a\\b[^>]*>([\\s\\S]*?)<\\/a>([\\s\\S]*?)<\\/p>/gi)) {\n    const link = text(m[1]);\n    const label = text(m[2]);\n    if (/^https?:\\/\\/\\S+$/i.test(link) && label.replace(/[\\s\\-–—]/g, '')) found.push({ link, label });\n  }\n  // Plain-text version, if the HTML gave nothing\n  if (!found.length) {\n    for (const line of String(e.textPlain || e.text || '').split(/\\r?\\n/)) {\n      const m = line.trim().match(/^(https?:\\/\\/\\S+)\\s+[-–—]\\s+(.+)$/);\n      if (m) found.push({ link: m[1], label: m[2] });\n    }\n  }\n  return found.filter(({ link }) => { try { return !SKIP_HOSTS.test(new URL(link).hostname); } catch (err) { return false; } });\n};\n\nconst out = [];\nconst seen = new Set();\nlet first = true;\n\nfor (const item of $input.all()) {\n  const e = item.json;\n  const meta = e.metadata || {};\n  const emailInfo = {\n    alert_search: 'CBC career services email',\n    email_subject: e.subject || '',\n    email_date: e.date || '',\n    email_message_id: meta['message-id'] || '',\n  };\n  const lines = linesFromEmail(e);\n  if (!lines.length) {\n    out.push({ json: { source: 'cbc', parse_error: 'No job links found in email', ...emailInfo } });\n    continue;\n  }\n\n  for (const { link, label } of lines) {\n    if (!first) await sleep(DELAY_MS);\n    first = false;\n    const fromEmail = splitLabel(label);\n    const resolved = await resolveShortLink(this.helpers, link);\n    const url = canonical(resolved.url);\n    const id = `cbc-${hashId(url)}`;\n    if (seen.has(id)) continue;\n    seen.add(id);\n\n    const page = await readPosting(this.helpers, url);\n    const notes = [resolved.note, page.note].filter(Boolean);\n    out.push({\n      json: {\n        source: 'cbc',\n        job_id: id,\n        url,\n        title: page.title || fromEmail.title,\n        company: page.company || '',\n        location: page.location || fromEmail.location,\n        arrangement: page.arrangement || fromEmail.arrangement,\n        salary: page.salary || '',\n        flags: '',\n        description: page.description || '',\n        description_note: page.description ? '' : notes.join('; '),\n        reject_reason: page.closed ? 'Posting closed or filled' : '',\n        ...emailInfo,\n        status: 'new',\n      },\n    });\n  }\n}\n\nreturn out;\n"
+      },
+      "id": "163f4ae8-e341-43ac-8943-2ca39033ab0c",
+      "name": "Parse CBC career emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        288,
+        1312
+      ]
+    }
+  ],
+  "connections": {
+    "LinkedIn alerts (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "Parse alert emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse alert emails": {
+      "main": [
+        [
+          {
+            "node": "Read all job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip jobs already seen": {
+      "main": [
+        [
+          {
+            "node": "Stage 1 keyword filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stage 1 keyword filter": {
+      "main": [
+        [
+          {
+            "node": "Location and distance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Location and distance": {
+      "main": [
+        [
+          {
+            "node": "Fetch job description",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch job description": {
+      "main": [
+        [
+          {
+            "node": "Stage 2 model checklist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stage 2 model checklist": {
+      "main": [
+        [
+          {
+            "node": "Apply filter rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply filter rules": {
+      "main": [
+        [
+          {
+            "node": "Rejected?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rejected?": {
+      "main": [
+        [
+          {
+            "node": "Add to Rejected tab",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Has description?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Indeed email alerts": {
+      "main": [
+        [
+          {
+            "node": "Read all job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has description?": {
+      "main": [
+        [
+          {
+            "node": "Add to Ready-for-Review tab",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Add to Needs-Input tab",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read all job IDs": {
+      "main": [
+        [
+          {
+            "node": "Skip jobs already seen",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every day at 7 am": {
+      "main": [
+        [
+          {
+            "node": "Fetch Himalayas jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Himalayas jobs": {
+      "main": [
+        [
+          {
+            "node": "Read all job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Workopolis alerts (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "Parse Workopolis emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Workopolis emails": {
+      "main": [
+        [
+          {
+            "node": "Read all job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Indeed Alerts (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "Parse Indeed email alerts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Monster alerts (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "Parse Monster emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Monster emails": {
+      "main": [
+        [
+          {
+            "node": "Read all job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CBC career emails (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "Parse CBC career emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse CBC career emails": {
+      "main": [
+        [
+          {
+            "node": "Read all job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "nodeGroups": [],
+  "tags": []
+}
