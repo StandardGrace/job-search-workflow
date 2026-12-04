@@ -10,19 +10,19 @@ For the reasoning behind the design, see [TECHNICAL.md](TECHNICAL.md).
 
 ```mermaid
 flowchart TD
-    A[Job alert emails<br/>LinkedIn, Indeed, Workopolis,<br/>Monster, CBC career services] --> N
-    B[Himalayas remote jobs API<br/>daily at 7 am] --> N
-    N[n8n workflow<br/>parse, dedupe, filter] -->|clear misses| R[Rejected tab]
-    N -->|has a description| RT[Rating step<br/>two local models]
-    N -->|no description yet| NI[Needs-Input tab]
-    RT -->|both models say low or wrong| R
-    RT -->|high or mid, with fit notes| RR[Ready-for-Review tab]
-    NI -->|description filled in and rated<br/>with Claude in Chrome| RR
-    RR -->|best matches picked| RV[Reviewed tab]
-    RV --> AP[Tailor resume and cover letter<br/>with Claude, then apply]
-    AP --> C[Completed tab]
-    AP --> TR[RatTracer job tracker]
-    RV -.->|periodic expiry check| R
+    A[Job alert emails] --> N
+    B[Himalayas API] --> N
+    N[n8n intake and filters] -->|clear misses| R[Rejected]
+    N -->|has description| RT[Two-model rating]
+    N -->|no description| NI[Needs-Input]
+    RT -->|both say low or wrong| R
+    RT -->|high or mid| RR[Ready-for-Review]
+    NI -->|filled in and rated| RR
+    RR -->|best matches| RV[Reviewed]
+    RV --> AP[Tailor and apply]
+    AP --> C[Completed]
+    AP --> TR[RatTracer]
+    RV -.->|expired| R
 ```
 
 There are three stages:
