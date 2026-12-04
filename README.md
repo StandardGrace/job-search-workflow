@@ -1,6 +1,6 @@
 # Job Search Workflow
 
-My personal job search system. An [n8n](https://n8n.io/) workflow on my homelab collects job postings from email alerts and a public jobs API. It filters them against my criteria with fixed rules plus a small local language model, then sorts them into a Google Sheet. From there I triage the matches with Claude, tailor each application, and track it through to the result.
+My personal job search system. An [n8n](https://n8n.io/) workflow on my homelab collects job postings from email alerts and a public jobs API. It filters them against my criteria with fixed rules plus local language models, rates how well each one matches my background, and sorts them into a Google Sheet. From there I pick the best matches, tailor each application with Claude, and track it through to the result.
 
 The goal is a better signal-to-noise ratio: spend my time applying to the jobs that actually make sense for me, not wading through alert emails.
 
@@ -12,27 +12,26 @@ For the reasoning behind the design, see [TECHNICAL.md](TECHNICAL.md).
 flowchart TD
     A[Job alert emails<br/>LinkedIn, Indeed, Workopolis,<br/>Monster, CBC career services] --> N
     B[Himalayas remote jobs API<br/>daily at 7 am] --> N
-    N[n8n workflow<br/>parse, dedupe, filter, rate] --> R[Rejected tab]
-    N --> RR[Ready-for-Review tab<br/>has a description]
-    N --> NI[Needs-Input tab<br/>no description yet]
-    NI -->|description filled in<br/>with Claude in Chrome| T
-    RR --> T[Triage with Claude<br/>high / mid / low / wrong]
-    T -->|low, wrong| R
-    T -->|high, mid: stay in| RR
+    N[n8n workflow<br/>parse, dedupe, filter] -->|clear misses| R[Rejected tab]
+    N -->|has a description| RT[Rating step<br/>two local models]
+    N -->|no description yet| NI[Needs-Input tab]
+    RT -->|both models say low or wrong| R
+    RT -->|high or mid, with fit notes| RR[Ready-for-Review tab]
+    NI -->|description filled in and rated<br/>with Claude in Chrome| RR
     RR -->|best matches picked| RV[Reviewed tab]
     RV --> AP[Tailor resume and cover letter<br/>with Claude, then apply]
     AP --> C[Completed tab]
-    AP --> RT[RatTracer job tracker]
+    AP --> TR[RatTracer job tracker]
     RV -.->|periodic expiry check| R
 ```
 
 There are three stages:
 
-1. **Intake (automated):** n8n gathers and filters postings and writes them to the spreadsheet.
-2. **Triage (with Claude):** each surviving job gets a match rating, and the best ones move forward.
+1. **Intake and rating (automated):** n8n gathers postings, filters them, rates the ones with descriptions, and writes everything to the spreadsheet.
+2. **Triage (me, with Claude for the gaps):** I pick the best matches. Postings the server can't read get filled in and rated in a supervised session.
 3. **Apply (with Claude):** the resume and cover letter are tailored to the posting, the application is sent, and it's tracked.
 
-## Stage 1: Intake (n8n)
+## Stage 1: Intake and rating (n8n)
 
 The workflow is in [`automated-jobsearch-email-intake.json`](automated-jobsearch-email-intake.json).
 
@@ -44,7 +43,7 @@ The workflow is in [`automated-jobsearch-email-intake.json`](automated-jobsearch
 | Indeed | Job alert emails (IMAP) | Not fetched: goes to Needs-Input |
 | Workopolis | Job alert emails (IMAP) | Not fetched: goes to Needs-Input |
 | Monster | Job alert emails (IMAP) | Not fetched: goes to Needs-Input |
-| CBC career services | Hand-written emails from my college's career office (IMAP) | Read from the employer's site where possible (Workday, BambooHR, or the standard `JobPosting` data many career sites include) |
+| CBC career services | Hand-written emails from my college's career office (IMAP), one job per line | Read from the employer's site where possible (Workday, BambooHR, or the standard `JobPosting` data many career sites include) |
 | Himalayas | [Public remote jobs API](https://himalayas.app/docs/remote-jobs-api), once a day | Included in the API response |
 
 Each email source has its own mailbox folder, filled by mail rules. Each IMAP trigger reads only unread messages.
@@ -53,14 +52,15 @@ Each email source has its own mailbox folder, filled by mail rules. Each IMAP tr
 
 Every source has its own parser, and all of them feed the same chain:
 
-1. **Parse:** pull each job card out of the email (or API response) into a common shape: title, company, location, arrangement, salary, URL and a stable job ID.
+1. **Parse:** pull each job out of the email (or API response) into a common shape: title, company, location, arrangement, salary, URL and a stable job ID.
 2. **Skip jobs already seen:** compare against every job ID already in the spreadsheet (the `All IDs` tab), plus a backup list kept in the workflow's static data in case rows were deleted.
-3. **Stage 1 keyword filter:** reject clear-cut misses from the title and company alone, such as SDET roles and non-software QA (food safety, manufacturing, construction and so on).
-4. **Location and distance:** geocode the location with OpenStreetMap Nominatim (cached, at most one request per second) and measure the straight-line distance from home.
+3. **Stage 1 keyword filter:** reject clear-cut misses from the title and company alone, such as SDET titles and non-software QA (food safety, manufacturing, construction and so on).
+4. **Location and distance:** geocode the location with OpenStreetMap Nominatim (cached, at most one request per second) and measure the straight-line distance from home. CBC email lines sometimes end with the employer's name ("Toronto – McDonalds"), so every piece of the line is a location candidate and the first one Nominatim confirms as a real town or city is used.
 5. **Fetch job description:** for LinkedIn jobs still in the running, read the description from the public job page, spaced three seconds apart.
-6. **Stage 2 model checklist:** a local model (`qwen3:8b` through Ollama) answers fixed questions about the posting, returned as structured JSON: what the main work is, whether it's a software job, the role type, work arrangement, remote country restrictions, whether French is required, and salary. The model answers the questions; it doesn't make the keep/reject decision.
+6. **Stage 2 model checklist:** a local model (`qwen3:8b` through Ollama) answers fixed questions about the posting, returned as structured JSON: what the main work is, whether it's a software job, the role type, work arrangement, remote country restrictions, whether French is required, salary, and whether test automation or a testing certification is a must-have. The model answers the questions; it doesn't make the keep/reject decision.
 7. **Apply filter rules:** plain code makes the decision from those answers (see below).
-8. **Route:** rejects go to the **Rejected** tab; keepers go to **Ready-for-Review** if they have a description, or **Needs-Input** if not.
+8. **Rate the match:** every kept job with a description is rated high, mid, low or wrong against my profile (see below).
+9. **Route:** rejects go to the **Rejected** tab; rated keepers go to **Ready-for-Review**; jobs without a description go to **Needs-Input**.
 
 ### Filter rules
 
@@ -68,9 +68,12 @@ The rule of thumb is **flag, don't reject**, unless a job is clearly wrong for m
 
 | Situation | Result |
 |---|---|
+| SDET in the title | Reject (Stage 1) |
 | Not a software or IT role | Reject |
 | Role type outside my targets (with a description to judge from) | Reject |
-| Role type unclear because there's no description | Keep, flagged `role unclear: check posting` |
+| No description, and the title clearly names a developer role above junior (senior, staff, lead, principal…), unless it's a QA, test, automation, release, validation or verification title | Reject |
+| No description, role type otherwise unclear | Keep, flagged `role unclear: check posting` |
+| Test automation or a testing certification is a must-have (not just an asset) | Reject |
 | Remote, restricted to countries that leave out Canada | Reject |
 | Remote, employer outside Canada but open to Canadians | Keep, flagged `outside Canada` |
 | Hybrid, in range | Keep, flagged `hybrid: check terms` |
@@ -80,7 +83,24 @@ The rule of thumb is **flag, don't reject**, unless a job is clearly wrong for m
 | On-site, out of range, lower or no salary | Reject |
 | French required | Keep, flagged `bilingual` |
 
-Target role types: software and games QA, QA for banking or insurance software, government IT, junior developer, and AI training and evaluation work. No seniority level is filtered out.
+Target role types: software and games QA, QA for banking or insurance software, government IT, junior developer, and AI training and evaluation work. No QA seniority level is filtered out.
+
+### Match rating
+
+Each kept job with a description is compared with a written profile of my background (experience, skills, eligibility, and a list of gaps):
+
+1. **Fast pass:** `qwen3.5:9b` (thinking off) rates every job. High and mid are final.
+2. **Second opinion:** jobs the fast pass calls low or wrong are rated again by `qwen3:8b` with thinking on.
+3. **Decision:** a job goes to Rejected only when **both** models call it low or wrong. Anything else is kept, with the final rating in the `status` column.
+
+| Rating | Meaning |
+|---|---|
+| high | No must-haves missing; at most a few nice-to-haves missing |
+| mid | One or two must-haves missing, or many nice-to-haves missing |
+| low | In my target field, but three or more must-haves missing, or a core one |
+| wrong | Outside my target field |
+
+The model's one-line fit summary and the must-haves I'm missing go in the `notes` column, so I can judge a job without opening it. If a rating call fails, the job is kept with a note rather than dropped.
 
 ## Stage 2: Triage
 
@@ -89,26 +109,17 @@ The spreadsheet has these tabs:
 | Tab | What's in it |
 |---|---|
 | **Needs-Input** | Jobs without a description yet |
-| **Ready-for-Review** | Jobs with a description, waiting to be rated, and rated mid/high matches |
+| **Ready-for-Review** | Rated high and mid matches, with fit notes |
 | **Reviewed** | The best matches, picked to apply to |
 | **Completed** | Jobs I've applied to |
-| **Rejected** | Pipeline rejects, low and wrong matches, and closed postings |
+| **Rejected** | Pipeline rejects, low and wrong matches, and closed postings, each with a reason |
 | **All IDs** | A single formula listing every job ID from the other tabs, used by the duplicate check |
 
 How a triage session goes:
 
-1. **Fill in missing descriptions.** Indeed, Workopolis and Monster block server-side requests, so the Needs-Input tab works as a reading list. Claude in Chrome opens each posting in my own browser and copies the description into the sheet.
-2. **Rate each job.** Claude rates each posting against my criteria in a chat session, using the status column:
-
-   | Rating | Meaning | Where it goes |
-   |---|---|---|
-   | high | Meets basically all of the requirements; at most a few nice-to-haves missing | Stays in the flow |
-   | mid | Meets most requirements but misses a few, or misses many nice-to-haves | Stays in the flow |
-   | low | In my target field but doesn't reach mid | Rejected |
-   | wrong | Not a match at all, or shouldn't have been picked up | Rejected |
-
-   The exact criteria shift as my search evolves.
-3. **Pick the best matches.** I move the jobs I want to apply to from Ready-for-Review to **Reviewed**.
+1. **Fill in missing descriptions.** Indeed, Workopolis and Monster block server-side requests, so the Needs-Input tab works as a reading list. Claude in Chrome opens each posting in my own browser, copies the description into the sheet, and rates it on the same scale.
+2. **Pick the best matches.** Using the ratings and fit notes, I move the jobs I want to apply to from Ready-for-Review to **Reviewed**.
+3. **Skim the Rejected tab now and then.** Rating rejects carry the reason `Rating: low (both models agree)` or `wrong`, so any good job the models got wrong is easy to spot and move back.
 4. **Clear out expired postings.** Every so often, Claude in Chrome checks whether any listed jobs have closed and moves them to Rejected with the status `closed`.
 
 ## Stage 3: Apply
@@ -126,7 +137,7 @@ For each job in Reviewed:
 You'll need:
 
 - **n8n** (self-hosted). The Code nodes use `this.helpers.httpRequest`, so they need outbound network access.
-- **Ollama** with `qwen3:8b` pulled (`ollama pull qwen3:8b`), reachable from n8n.
+- **Ollama**, reachable from n8n, with `qwen3:8b` and `qwen3.5:9b` pulled (`ollama pull qwen3:8b`, `ollama pull qwen3.5:9b`). Each needs about 6.5 GB of GPU memory; they run one at a time, so an 8 GB card is enough.
 - **An IMAP mailbox** with one folder per alert source. The workflow expects `LinkedIn/LinkedIn Alerts`, `Indeed/Indeed Alerts`, `Workopolis/Workopolis Alerts`, `Monster/Monster Alerts` and `CBC/CBC Alerts`. Rename them in the IMAP nodes to match yours.
 - **A Google service account** with access to your spreadsheet (share the sheet with the service account's email address).
 - **A Google Sheet** with the tabs `Ready-for-Review`, `Needs-Input`, `Reviewed`, `Completed` and `Rejected`, each with this header row:
@@ -154,6 +165,11 @@ Then:
    | Stage 2 model checklist | `OLLAMA_URL`, `MODEL` | Where Ollama runs (replace `YOUR_IP_HERE`) and which model to use |
    | Stage 2 model checklist | `SYSTEM` prompt | Your target role types |
    | Apply filter rules | `RELOCATION_MIN` | The salary floor that makes an out-of-range on-site job worth flagging |
+   | Build fast rating request | `OLLAMA_URL`, `FAST_MODEL` | Where Ollama runs (replace `YOUR_IP_HERE`) and the fast rating model |
+   | Build fast rating request | `PROFILE` | **Your own profile.** The public copy has a template to fill in; the ratings are only as good as this |
+   | Build fast rating request | `RULES` | Your target field and the rating definitions |
+   | Build second opinion request | `SECOND_MODEL` | The model that double-checks low and wrong ratings |
+   | Parse CBC career emails | `DEFAULT_PROVINCE` | Added to bare city names from the email |
    | Fetch Himalayas jobs | `QUERIES` | Search terms for remote jobs |
    | Skip jobs already seen | `PARSERS` | Names of the parser nodes (update it if you rename one) |
 
@@ -162,6 +178,7 @@ Then:
 ## Notes and limits
 
 - **Personal use.** This is built for one person's job search, at low volume, with requests spaced out. If you adapt it, check each site's terms.
+- **Rating accuracy.** On a test set of 40 jobs I had already rated (10 per rating), the two-model setup kept 19 of 20 good jobs and caught 15 of 20 poor ones. It's a filter, not a judge, which is why rejects need both models to agree and the Rejected tab keeps a reason for every job.
 - **Bot protection.** Indeed, Workopolis and Monster pages aren't fetched by the server; those descriptions are filled in by hand (or with a supervised browser session).
 - **Nominatim** asks for at most one request per second and an identifying User-Agent; the workflow does both and caches every place it looks up.
 - **Himalayas** asks that applications go through their `applicationLink` and that they're credited with a link back; the `url` column does both.
@@ -169,4 +186,7 @@ Then:
 
 ## Where it could go next
 
-The process still has room for honing. The main candidate is bringing more AI into the initial pipeline, so less of the triage depends on a manual session.
+- **Automated expiry checks:** re-read listed postings on a schedule and move closed ones to Rejected, where the site allows it.
+- **A duplicate-detection step** for the same job arriving from different boards under different IDs.
+- **Rating Needs-Input jobs automatically** once their descriptions are filled in.
+- **A dedicated fit-summary column** in place of the notes column.

@@ -59,7 +59,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Geocodes each job's location with OpenStreetMap Nominatim and measures straight-line distance\n// from home. Results are cached so each place is looked up once (max 1 request/second).\nconst HOME = { lat: 45.311, lon: -74.637 };          // Alexandria, ON\nconst MAX_KM = 150;\nconst USER_AGENT = 'AutomatedJobsearch/1.0 (personal job search tool)';\n\nconst memory = $getWorkflowStaticData('global');\nmemory.geocache = memory.geocache || {};\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\n\nconst km = (a, b) => {\n  const rad = (d) => (d * Math.PI) / 180;\n  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2\n    + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;\n  return 2 * 6371 * Math.asin(Math.sqrt(h));\n};\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const res = { distance_km: '', in_range: null, country_code: '', location_note: '' };\n  if (!j.reject_reason && j.location) {\n    const key = j.location.toLowerCase();\n    if (!(key in memory.geocache)) {\n      try {\n        await sleep(1100);\n        const hits = await this.helpers.httpRequest({\n          url: 'https://nominatim.openstreetmap.org/search',\n          qs: { q: j.location, format: 'jsonv2', limit: 1, addressdetails: 1 },\n          headers: { 'User-Agent': USER_AGENT },\n          json: true,\n        });\n        const h = hits && hits[0];\n        memory.geocache[key] = h\n          ? { lat: +h.lat, lon: +h.lon, country: (h.address && h.address.country_code) || '', level: h.addresstype || h.type || '' }\n          : null;\n      } catch (e) {\n        res.location_note = `Geocoding failed: ${e.message}`;\n      }\n    }\n    const g = memory.geocache[key];\n    if (g) {\n      res.country_code = g.country;\n      if (['country', 'state', 'province', 'region'].includes(g.level)) {\n        res.location_note = 'Location too broad to measure';\n      } else {\n        const d = Math.round(km(HOME, g));\n        res.distance_km = d;\n        res.in_range = d <= MAX_KM || (/\\bkingston\\b/i.test(j.location) && /\\b(ON|Ontario)\\b/.test(j.location));\n      }\n    } else if (!res.location_note && key in memory.geocache) {\n      res.location_note = 'Location not found';\n    }\n  }\n  out.push({ json: { ...j, ...res } });\n}\nreturn out;\n"
+        "jsCode": "// Geocodes each job's location with OpenStreetMap Nominatim and measures straight-line distance\n// from home. Results are cached so each place is looked up once (max 1 request/second).\n// Jobs from the CBC emails can carry several location candidates; the first one that turns out\n// to be a real town or city is used, and becomes the job's location.\nconst HOME = { lat: 45.311, lon: -74.637 };          // Alexandria, ON\nconst MAX_KM = 150;\nconst USER_AGENT = 'AutomatedJobsearch/1.0 (personal job search tool)';\nconst PLACE_TYPES = ['city', 'town', 'village', 'hamlet', 'suburb', 'neighbourhood', 'quarter', 'city_district', 'municipality', 'borough'];\n\nconst memory = $getWorkflowStaticData('global');\nmemory.geocache = memory.geocache || {};\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\n\nconst km = (a, b) => {\n  const rad = (d) => (d * Math.PI) / 180;\n  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2\n    + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lon - a.lon) / 2) ** 2;\n  return 2 * 6371 * Math.asin(Math.sqrt(h));\n};\n\n// Looks a place up once and caches it. Returns { g, failed }.\nconst geocode = async (location) => {\n  const key = location.toLowerCase();\n  if (key in memory.geocache) return { g: memory.geocache[key] };\n  try {\n    await sleep(1100);\n    const hits = await this.helpers.httpRequest({\n      url: 'https://nominatim.openstreetmap.org/search',\n      qs: { q: location, format: 'jsonv2', limit: 1, addressdetails: 1 },\n      headers: { 'User-Agent': USER_AGENT },\n      json: true,\n    });\n    const h = hits && hits[0];\n    memory.geocache[key] = h\n      ? { lat: +h.lat, lon: +h.lon, country: (h.address && h.address.country_code) || '', level: h.addresstype || h.type || '' }\n      : null;\n    return { g: memory.geocache[key] };\n  } catch (e) {\n    return { g: null, failed: `Geocoding failed: ${e.message}` };\n  }\n};\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const res = { distance_km: '', in_range: null, country_code: '', location_note: '' };\n  let location = j.location;\n\n  if (!j.reject_reason && (j.location_candidates || []).length > 1) {\n    // Pick the first candidate that is a real town or city\n    for (const candidate of j.location_candidates) {\n      const { g } = await geocode(candidate);\n      if (g && PLACE_TYPES.includes(g.level)) { location = candidate; break; }\n    }\n    res.location = location;\n  }\n\n  if (!j.reject_reason && location) {\n    const { g, failed } = await geocode(location);\n    if (failed) res.location_note = failed;\n    else if (g) {\n      res.country_code = g.country;\n      if (['country', 'state', 'province', 'region'].includes(g.level)) {\n        res.location_note = 'Location too broad to measure';\n      } else {\n        const d = Math.round(km(HOME, g));\n        res.distance_km = d;\n        res.in_range = d <= MAX_KM || (/\\bkingston\\b/i.test(location) && /\\b(ON|Ontario)\\b/.test(location));\n      }\n    } else {\n      res.location_note = 'Location not found';\n    }\n  }\n  out.push({ json: { ...j, ...res } });\n}\nreturn out;"
       },
       "id": "eaf49b3c-f972-4714-b6da-4d03e39136b7",
       "name": "Location and distance",
@@ -85,7 +85,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Stage 2: the local model answers fixed questions. It does not make the keep/reject decision.\nconst OLLAMA_URL = 'http://YOUR_IP_HERE:11434';   // change if Ollama runs elsewhere\nconst MODEL = 'qwen3:8b';                          // run `ollama pull qwen3:8b` on the Ollama host first\n\nconst SCHEMA = {\n  type: 'object',\n  properties: {\n    main_work: { type: 'string' },\n    software_job: { type: 'string', enum: ['yes', 'no'] },\n    role_type: { type: 'string', enum: ['software_games_qa', 'banking_insurance_software_qa', 'government_it', 'junior_developer', 'ai_training', 'other'] },\n    work_arrangement: { type: 'string', enum: ['on-site', 'hybrid', 'remote', 'unknown'] },\n    remote_country_restriction: { type: 'string' },\n    bilingual_required: { type: 'string', enum: ['yes', 'no', 'unknown'] },\n    salary_min: { type: ['number', 'null'] },\n    salary_max: { type: ['number', 'null'] },\n    salary_period: { type: 'string', enum: ['year', 'hour', 'unknown'] },\n  },\n  required: ['main_work', 'software_job', 'role_type', 'work_arrangement', 'remote_country_restriction', 'bilingual_required', 'salary_min', 'salary_max', 'salary_period'],\n};\n\nconst SYSTEM = `You read job postings and answer questions about them. Use only what the posting says. If something is not stated, answer \"unknown\" (or null for numbers).\n\nmain_work: one short sentence saying what this person mainly builds, tests, checks or manages. Name the thing itself (for example: a web app, mobile games, banking software, an EHR system, aircraft parts, pipe manufacturing, construction sites, a quality management system). Only if the job description says \"(not available)\", answer \"not stated\" and do not guess from these examples. Answer this before anything else.\n\nsoftware_job: \"yes\" if the main work is building, testing, releasing or supporting software, apps, websites, games, data systems or IT systems, or rating, reviewing, testing, labelling or writing for AI models (AI training and evaluation work). Titles like QA Analyst, QA Engineer, Quality Analyst, Tester or Test Lead are software jobs when the posting talks about applications, test cases, defects or bugs, regression testing, APIs, Jira or similar tools, or the software development life cycle, whatever industry the employer is in. A roofing, insurance or healthcare company can hire a software tester.\nAnswer \"no\" only when the thing being built, tested or checked is physical or regulatory rather than software: construction, civil engineering, infrastructure, manufacturing, food, pharmaceuticals, medical devices, aerospace or electronics hardware, ISO 9001 quality management systems, inspections, supplier or contractor audits, financial control testing, or physical testing. Also \"no\" for operations, logistics, sales, security systems installation and general management.\nIf there is no description and the title alone could be either, answer \"yes\" so a person can check it. If main_work is \"not stated\", always answer \"yes\".\n\nrole_type (if software_job is \"no\", always answer \"other\"):\n- software_games_qa: testing or quality assurance of software or video games, at any level from analyst to director\n- banking_insurance_software_qa: testing or quality assurance of software at a bank, insurer or financial company\n- government_it: an IT role (software, systems, data or infrastructure) where the employer is a government department, agency or other public-sector body. Private companies are never government_it.\n- junior_developer: entry-level or junior software developer\n- ai_training: AI training or evaluation work, often contract or hourly: rating or comparing AI responses, reviewing against rubrics, annotation or labelling, red-teaming or safety testing, writing prompts or answers for models, testing AI agents. Use this only when the work needs no specialist credential or background such as a law or medical licence, robotics or lab experience, voice acting, or years running a specific kind of business; otherwise answer \"other\".\n- other: anything else\n\nremote_country_restriction: if a remote job requires living in or being authorized to work in specific countries or a region (for example \"United States\", \"Europe\", \"Latin America\"), name them all as written; otherwise \"none\" or \"unknown\".\nbilingual_required: \"yes\" only if French (or another second language) is required, not just an asset.\nsalary: numbers only, as written in full (write 85000, not 85 or 85k), no currency symbols.`;\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  let model = {};\n  let model_note = '';\n  if (!j.reject_reason) {\n    const user = [\n      `Title: ${j.title}`,\n      `Company: ${j.company}`,\n      `Location: ${j.location}`,\n      `Work arrangement in listing: ${j.arrangement || 'not stated'}`,\n      `Salary in listing: ${j.salary || 'not stated'}`,\n      '',\n      'Job description:',\n      (j.description || '(not available)').slice(0, 12000),\n    ].join('\\n');\n    try {\n      const res = await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${OLLAMA_URL}/api/chat`,\n        body: {\n          model: MODEL,\n          stream: false,\n          think: false,\n          format: SCHEMA,\n          options: { temperature: 0, num_ctx: 8192 },\n          messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }],\n        },\n        json: true,\n        timeout: 180000,\n      });\n      model = JSON.parse(res.message.content);\n    } catch (e) {\n      model_note = `Model call failed: ${e.message}`;\n    }\n  }\n  out.push({ json: { ...j, model, model_note } });\n}\nreturn out;"
+        "jsCode": "// Stage 2: the local model answers fixed questions. It does not make the keep/reject decision.\nconst OLLAMA_URL = 'http://YOUR_IP_HERE:11434';   // change if Ollama runs elsewhere\nconst MODEL = 'qwen3:8b';                          // run `ollama pull qwen3:8b` on the Ollama host first\n\nconst SCHEMA = {\n  type: 'object',\n  properties: {\n    main_work: { type: 'string' },\n    software_job: { type: 'string', enum: ['yes', 'no'] },\n    role_type: { type: 'string', enum: ['software_games_qa', 'banking_insurance_software_qa', 'government_it', 'junior_developer', 'ai_training', 'other'] },\n    work_arrangement: { type: 'string', enum: ['on-site', 'hybrid', 'remote', 'unknown'] },\n    remote_country_restriction: { type: 'string' },\n    bilingual_required: { type: 'string', enum: ['yes', 'no', 'unknown'] },\n    salary_min: { type: ['number', 'null'] },\n    salary_max: { type: ['number', 'null'] },\n    salary_period: { type: 'string', enum: ['year', 'hour', 'unknown'] },\n    automation_required: { type: 'string', enum: ['yes', 'no', 'unknown'] },\n    certification_required: { type: 'string', enum: ['yes', 'no', 'unknown'] },\n  },\n  required: ['main_work', 'software_job', 'role_type', 'work_arrangement', 'remote_country_restriction', 'bilingual_required', 'salary_min', 'salary_max', 'salary_period', 'automation_required', 'certification_required'],\n};\n\nconst SYSTEM = `You read job postings and answer questions about them. Use only what the posting says. If something is not stated, answer \"unknown\" (or null for numbers).\n\nmain_work: one short sentence saying what this person mainly builds, tests, checks or manages. Name the thing itself (for example: a web app, mobile games, banking software, an EHR system, aircraft parts, pipe manufacturing, construction sites, a quality management system). Only if the job description says \"(not available)\", answer \"not stated\" and do not guess from these examples. Answer this before anything else.\n\nsoftware_job: \"yes\" if the main work is building, testing, releasing or supporting software, apps, websites, games, data systems or IT systems, or rating, reviewing, testing, labelling or writing for AI models (AI training and evaluation work). Titles like QA Analyst, QA Engineer, Quality Analyst, Tester or Test Lead are software jobs when the posting talks about applications, test cases, defects or bugs, regression testing, APIs, Jira or similar tools, or the software development life cycle, whatever industry the employer is in. A roofing, insurance or healthcare company can hire a software tester.\nAnswer \"no\" only when the thing being built, tested or checked is physical or regulatory rather than software: construction, civil engineering, infrastructure, manufacturing, food, pharmaceuticals, medical devices, aerospace or electronics hardware, ISO 9001 quality management systems, inspections, supplier or contractor audits, financial control testing, or physical testing. Also \"no\" for operations, logistics, sales, security systems installation and general management.\nIf there is no description and the title alone could be either, answer \"yes\" so a person can check it. If main_work is \"not stated\", always answer \"yes\".\n\nrole_type (if software_job is \"no\", always answer \"other\"):\n- software_games_qa: testing or quality assurance of software or video games, at any level from analyst to director\n- banking_insurance_software_qa: testing or quality assurance of software at a bank, insurer or financial company\n- government_it: an IT role (software, systems, data or infrastructure) where the employer is a government department, agency or other public-sector body. Private companies are never government_it.\n- junior_developer: entry-level or junior software developer\n- ai_training: AI training or evaluation work, often contract or hourly: rating or comparing AI responses, reviewing against rubrics, annotation or labelling, red-teaming or safety testing, writing prompts or answers for models, testing AI agents. Use this only when the work needs no specialist credential or background such as a law or medical licence, robotics or lab experience, voice acting, or years running a specific kind of business; otherwise answer \"other\".\n- other: anything else\n\nremote_country_restriction: if a remote job requires living in or being authorized to work in specific countries or a region (for example \"United States\", \"Europe\", \"Latin America\"), name them all as written; otherwise \"none\" or \"unknown\".\nbilingual_required: \"yes\" only if French (or another second language) is required, not just an asset.\nsalary: numbers only, as written in full (write 85000, not 85 or 85k), no currency symbols.\nautomation_required: \"yes\" only if the posting makes hands-on test automation a must-have: building or maintaining automated software tests or test frameworks in code (for example Selenium, Playwright, Cypress or Appium with Java, Python or JavaScript), the work an SDET or automation tester does. \"no\" if test automation is listed as an asset, a plus, preferred or nice to have, or is not mentioned. Unit tests that developers write as part of their own coding do not count. If the job description says \"(not available)\", answer \"unknown\".\ncertification_required: \"yes\" only if the posting requires a software testing or test automation certification, not just lists one as an asset or preferred. \"no\" otherwise. If the job description says \"(not available)\", answer \"unknown\".`;\n\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  let model = {};\n  let model_note = '';\n  if (!j.reject_reason) {\n    const user = [\n      `Title: ${j.title}`,\n      `Company: ${j.company}`,\n      `Location: ${j.location}`,\n      `Work arrangement in listing: ${j.arrangement || 'not stated'}`,\n      `Salary in listing: ${j.salary || 'not stated'}`,\n      '',\n      'Job description:',\n      (j.description || '(not available)').slice(0, 12000),\n    ].join('\\n');\n    try {\n      const res = await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${OLLAMA_URL}/api/chat`,\n        body: {\n          model: MODEL,\n          stream: false,\n          think: false,\n          format: SCHEMA,\n          options: { temperature: 0, num_ctx: 8192 },\n          messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }],\n        },\n        json: true,\n        timeout: 180000,\n      });\n      model = JSON.parse(res.message.content);\n    } catch (e) {\n      model_note = `Model call failed: ${e.message}`;\n    }\n  }\n  out.push({ json: { ...j, model, model_note } });\n}\nreturn out;"
       },
       "id": "5e772d1a-a77e-49b3-8ff3-b6e9a21428d3",
       "name": "Stage 2 model checklist",
@@ -98,7 +98,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Sheets does not turn the long Indeed, Workopolis and Monster addresses into links on its own,\n// so they go in as a link formula with short text.\nconst LINK_TEXT = { indeed: 'Open on Indeed', workopolis: 'Open on Workopolis', monster: 'Open on Monster' };\nconst sheetLink = (j) => {\n  const url = j.url || '';\n  if (!LINK_TEXT[j.source] || !url) return url;\n  return `=HYPERLINK(\"${url.replace(/\"/g, '\"\"')}\",\"${LINK_TEXT[j.source]}\")`;\n};\n\n// Applies the filter rules (see \"Job pipeline filter rules\" doc) and shapes rows for the sheet.\nconst RELOCATION_MIN = 80000;   // bottom of posted range, annual\nconst PER_YEAR = { hour: 2080, week: 52, month: 12, year: 1 };   // hourly at 40 h x 52 weeks\n\nconst memory = $getWorkflowStaticData('global');\nmemory.seenJobs = memory.seenJobs || [];\n\nconst salaryFloor = (j) => {\n  const m = j.model || {};\n  let min = typeof m.salary_min === 'number' ? m.salary_min : null;\n  let period = m.salary_period;\n  if (min === null && j.salary) {\n    const nums = j.salary.replace(/,/g, '').match(/\\d+(\\.\\d+)?\\s*[kK]?/g);\n    if (nums) {\n      min = parseFloat(nums[0]) * (/k/i.test(nums[0]) ? 1000 : 1);\n      period = /hour|hr/i.test(j.salary) ? 'hour' : /week/i.test(j.salary) ? 'week' : /month/i.test(j.salary) ? 'month' : 'year';\n    }\n  }\n  if (min === null) return null;\n  if (period === 'year' && min < 1000) min *= 1000;   // \"80-90 / year\" means $80K-$90K\n  return min * (PER_YEAR[period] || 1);\n};\n\nconst today = new Date().toISOString().slice(0, 10);\nconst out = [];\n\nfor (const item of $input.all()) {\n  const j = item.json;\n  const m = j.model || {};\n  const flags = [];\n  let reject = j.reject_reason || '';\n\n  if (!reject) {\n    const arrangement = (j.arrangement || m.work_arrangement || 'unknown').toLowerCase();\n    const restriction = (m.remote_country_restriction || '').trim();\n    const floor = salaryFloor(j);\n\n    if (j.model_note) flags.push('model check failed');\n    if (j.description_note && !['indeed', 'workopolis', 'monster'].includes(j.source)) flags.push('no description');\n    if (m.software_job === 'no') reject = 'Not a software or IT role';\n    // With no description the model can only guess the role type from the title, so keep the job for a person to check\n    else if (m.role_type === 'other' && !(j.description || '').trim()) flags.push('role unclear: check posting');\n    else if (m.role_type === 'other') reject = 'Role type: other';\n\n    if (!reject) {\n      if (arrangement === 'remote') {\n        // Reject only when the named places leave Canada out (\"Canada, United States\" passes; \"Europe\" doesn't)\n        if (restriction && !/canada|north america|worldwide|anywhere|^none$|^unknown$/i.test(restriction)) reject = `Remote, restricted to ${restriction}`;\n        else if (j.country_code && j.country_code !== 'ca') flags.push('outside Canada');\n      } else if (arrangement === 'hybrid') {\n        if (j.in_range === true) flags.push('hybrid: check terms');\n        else if (j.in_range === false) flags.push('hybrid: outside range');\n        else flags.push('hybrid: location unclear');\n      } else if (arrangement === 'on-site') {\n        if (j.in_range === false) {\n          if (floor !== null && floor >= RELOCATION_MIN) flags.push('relocation');\n          else reject = floor === null ? 'On-site, out of range, no salary' : 'On-site, out of range, salary below $80k';\n        } else if (j.in_range !== true) flags.push('location unclear');\n      } else {\n        flags.push('arrangement unknown');\n        if (j.in_range === false) flags.push('outside range');\n      }\n    }\n    if (!reject && m.bilingual_required === 'yes') flags.push('bilingual');\n  }\n\n  if (j.job_id) memory.seenJobs.push(j.job_id);\n\n  out.push({\n    json: {\n      result: reject ? 'reject' : 'keep',\n      date_found: today,\n      job_id: j.job_id || '',\n      title: j.title || '',\n      company: j.company || '',\n      location: j.location || '',\n      arrangement: j.arrangement || m.work_arrangement || '',\n      distance_km: j.distance_km,\n      flags: flags.join('; '),\n      reason: reject,\n      salary: j.salary || (m.salary_min ? `${m.salary_min}${m.salary_max ? '-' + m.salary_max : ''} / ${m.salary_period}` : ''),\n      role_type: m.role_type || '',\n      bilingual: m.bilingual_required || '',\n      linkedin_tags: j.flags || '',\n      url: sheetLink(j),\n      status: reject ? '' : ((j.description || '').trim() ? 'ready' : 'description needed'),\n      description: (j.description || '').slice(0, 45000),\n      notes: [j.location_note, j.description_note, j.model_note].filter(Boolean).join('; '),\n    },\n  });\n}\n\nmemory.seenJobs = memory.seenJobs.slice(-5000);\nreturn out;"
+        "jsCode": "// Sheets does not turn the long Indeed, Workopolis and Monster addresses into links on its own,\n// so they go in as a link formula with short text.\nconst LINK_TEXT = { indeed: 'Open on Indeed', workopolis: 'Open on Workopolis', monster: 'Open on Monster' };\nconst sheetLink = (j) => {\n  const url = j.url || '';\n  if (!LINK_TEXT[j.source] || !url) return url;\n  return `=HYPERLINK(\"${url.replace(/\"/g, '\"\"')}\",\"${LINK_TEXT[j.source]}\")`;\n};\n\n// Applies the filter rules (see \"Job pipeline filter rules\" doc) and shapes rows for the sheet.\nconst RELOCATION_MIN = 80000;   // bottom of posted range, annual\n\n// With no description, a title that clearly names a developer role above junior level is rejected\n// instead of being kept for a look. QA-type titles are never caught by this.\nconst ABOVE_JUNIOR = /\\b(senior|sr|staff|lead|principal|architect|head|director|manager)\\b/i;\nconst DEV_ROLE = /\\b(developer|engineer|engineering|programmer|architect|devops|sre|data scientist)\\b/i;\nconst PROTECTED = /\\b(qa|qe|quality|test|tester|testing|testeur|assurance|qv|automation|release|validation|verification)\\b/i;\nconst seniorDevTitle = (t) => ABOVE_JUNIOR.test(t) && DEV_ROLE.test(t) && !PROTECTED.test(t);\nconst PER_YEAR = { hour: 2080, week: 52, month: 12, year: 1 };   // hourly at 40 h x 52 weeks\n\nconst memory = $getWorkflowStaticData('global');\nmemory.seenJobs = memory.seenJobs || [];\n\nconst salaryFloor = (j) => {\n  const m = j.model || {};\n  let min = typeof m.salary_min === 'number' ? m.salary_min : null;\n  let period = m.salary_period;\n  if (min === null && j.salary) {\n    const nums = j.salary.replace(/,/g, '').match(/\\d+(\\.\\d+)?\\s*[kK]?/g);\n    if (nums) {\n      min = parseFloat(nums[0]) * (/k/i.test(nums[0]) ? 1000 : 1);\n      period = /hour|hr/i.test(j.salary) ? 'hour' : /week/i.test(j.salary) ? 'week' : /month/i.test(j.salary) ? 'month' : 'year';\n    }\n  }\n  if (min === null) return null;\n  if (period === 'year' && min < 1000) min *= 1000;   // \"80-90 / year\" means $80K-$90K\n  return min * (PER_YEAR[period] || 1);\n};\n\nconst today = new Date().toISOString().slice(0, 10);\nconst out = [];\n\nfor (const item of $input.all()) {\n  const j = item.json;\n  const m = j.model || {};\n  const flags = [];\n  let reject = j.reject_reason || '';\n\n  if (!reject) {\n    const arrangement = (j.arrangement || m.work_arrangement || 'unknown').toLowerCase();\n    const restriction = (m.remote_country_restriction || '').trim();\n    const floor = salaryFloor(j);\n\n    if (j.model_note) flags.push('model check failed');\n    if (j.description_note && !['indeed', 'workopolis', 'monster'].includes(j.source)) flags.push('no description');\n    if (m.software_job === 'no') reject = 'Not a software or IT role';\n    // With no description the model can only guess the role type from the title, so keep the job for a person to check\n    else if (m.role_type === 'other' && !(j.description || '').trim()) {\n      if (seniorDevTitle(j.title || '')) reject = 'Title: developer role above junior (no description)';\n      else flags.push('role unclear: check posting');\n    }\n    else if (m.role_type === 'other') reject = 'Role type: other';\n\n    // SDET-type requirements: only when the posting makes them a must-have (needs a description to judge)\n    if (!reject && (j.description || '').trim()) {\n      if (m.automation_required === 'yes') reject = 'SDET requirement: test automation required';\n      else if (m.certification_required === 'yes') reject = 'SDET requirement: testing certification required';\n    }\n\n    if (!reject) {\n      if (arrangement === 'remote') {\n        // Reject only when the named places leave Canada out (\"Canada, United States\" passes; \"Europe\" doesn't)\n        if (restriction && !/canada|north america|worldwide|anywhere|^none$|^unknown$/i.test(restriction)) reject = `Remote, restricted to ${restriction}`;\n        else if (j.country_code && j.country_code !== 'ca') flags.push('outside Canada');\n      } else if (arrangement === 'hybrid') {\n        if (j.in_range === true) flags.push('hybrid: check terms');\n        else if (j.in_range === false) flags.push('hybrid: outside range');\n        else flags.push('hybrid: location unclear');\n      } else if (arrangement === 'on-site') {\n        if (j.in_range === false) {\n          if (floor !== null && floor >= RELOCATION_MIN) flags.push('relocation');\n          else reject = floor === null ? 'On-site, out of range, no salary' : 'On-site, out of range, salary below $80k';\n        } else if (j.in_range !== true) flags.push('location unclear');\n      } else {\n        flags.push('arrangement unknown');\n        if (j.in_range === false) flags.push('outside range');\n      }\n    }\n    if (!reject && m.bilingual_required === 'yes') flags.push('bilingual');\n  }\n\n  if (j.job_id) memory.seenJobs.push(j.job_id);\n\n  out.push({\n    json: {\n      result: reject ? 'reject' : 'keep',\n      date_found: today,\n      job_id: j.job_id || '',\n      title: j.title || '',\n      company: j.company || '',\n      location: j.location || '',\n      arrangement: j.arrangement || m.work_arrangement || '',\n      distance_km: j.distance_km,\n      flags: flags.join('; '),\n      reason: reject,\n      salary: j.salary || (m.salary_min ? `${m.salary_min}${m.salary_max ? '-' + m.salary_max : ''} / ${m.salary_period}` : ''),\n      role_type: m.role_type || '',\n      bilingual: m.bilingual_required || '',\n      linkedin_tags: j.flags || '',\n      url: sheetLink(j),\n      status: reject ? '' : ((j.description || '').trim() ? 'ready' : 'description needed'),\n      description: (j.description || '').slice(0, 45000),\n      notes: [j.location_note, j.description_note, j.model_note].filter(Boolean).join('; '),\n    },\n  });\n}\n\nmemory.seenJobs = memory.seenJobs.slice(-5000);\nreturn out;"
       },
       "id": "546ebda2-c3a4-4ea0-b286-f3149c3c987e",
       "name": "Apply filter rules",
@@ -171,7 +171,7 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.5,
       "position": [
-        2368,
+        3800,
         320
       ]
     },
@@ -432,8 +432,8 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.5,
       "position": [
-        2368,
-        496
+        3800,
+        520
       ]
     },
     {
@@ -646,8 +646,8 @@
       "type": "n8n-nodes-base.googleSheets",
       "typeVersion": 4.5,
       "position": [
-        2368,
-        704
+        3800,
+        720
       ]
     },
     {
@@ -804,7 +804,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// n8n Code node, mode \"Run Once for All Items\"\n// Input: items from the \"CBC career emails (IMAP)\" trigger, Format \"Simple\".\n// Output: one item per job link in a Canadian Business College career services email.\n//\n// These emails are written by hand, one job per line: \"<link> - <title> - <location>\".\n// The links point to many different career sites, often through tinyurl, so this node\n// follows each link and reads the posting where the site allows it:\n//   - Workday sites (*.myworkdayjobs.com): read through Workday's own job data address\n//   - BambooHR sites (*.bamboohr.com): read through BambooHR's job data address\n//   - any other site: read the standard \"JobPosting\" data block many career sites include\n// A posting that can't be read keeps the title and location from the email and goes to\n// Needs-Input with a note, like the other sources.\n\nconst DEFAULT_PROVINCE = 'ON';   // added to bare city names from the email (\"Stratford\" -> \"Stratford, ON\")\nconst DELAY_MS = 1500;           // pause between postings\nconst UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';\nconst SHORTENERS = /^(tinyurl\\.com|bit\\.ly|lnkd\\.in|ow\\.ly|t\\.co|rebrand\\.ly|shorturl\\.at|cutt\\.ly|is\\.gd|buff\\.ly|tiny\\.cc|rb\\.gy)$/i;\nconst TRACKING = /^(utm_.*|source|src|coref|clickuid|piq_.*|jobsite|idorigine|gh_src|ref|refid|trk.*|lisource)$/i;\nconst SKIP_HOSTS = /(^|\\.)(canadianbusinesscollege\\.com|campuslogin\\.com|cloud\\.microsoft|office\\.com|outlook\\.com)$/i;\n\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst ENT = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", middot: '·', ndash: '–', mdash: '—',\n  rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”', hellip: '…', bull: '•', eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç' };\nconst decodeEntities = (s) => String(s || '')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, n) => (n in ENT ? ENT[n] : m));\nconst text = (s) => decodeEntities(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\\s+/g, ' ').trim();\nconst toText = (html) => {\n  let h = String(html || '');\n  if (/&lt;\\/?[a-z]/i.test(h) && !/<\\/?[a-z][^>]*>/i.test(h)) h = decodeEntities(h);   // HTML sent as escaped text\n  return decodeEntities(h\n    .replace(/<br\\s*\\/?>/gi, '\\n')\n    .replace(/<li[^>]*>/gi, '\\n- ')\n    .replace(/<\\/(p|li|ul|ol|h\\d|div|tr)>/gi, '\\n')\n    .replace(/<[^>]+>/g, ''))\n    .replace(/[ \\t ]+/g, ' ')\n    .replace(/\\n\\s*\\n\\s*\\n+/g, '\\n\\n')\n    .trim();\n};\nconst hashId = (s) => {\n  let h = 2166136261;\n  for (const ch of s.toLowerCase().replace(/\\s+/g, ' ')) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }\n  return h.toString(36);\n};\nconst titleCase = (s) => s.replace(/\\b\\w/g, (c) => c.toUpperCase());\n\n// Same posting, same address: drop tracking parameters, the #fragment and a trailing slash\nconst canonical = (u) => {\n  try {\n    const url = new URL(u);\n    url.hash = '';\n    for (const k of [...url.searchParams.keys()]) if (TRACKING.test(k)) url.searchParams.delete(k);\n    url.hostname = url.hostname.toLowerCase();\n    return url.toString().replace(/\\/(\\?|$)/, '$1');\n  } catch (e) {\n    return u;\n  }\n};\n\nconst request = (helpers, options) => helpers.httpRequest({\n  method: 'GET',\n  headers: { 'User-Agent': UA, 'Accept-Language': 'en-CA,en;q=0.9', ...(options.headers || {}) },\n  timeout: 20000,\n  ...options,\n});\n\n// Follows tinyurl-style links one hop at a time without loading the final page\nconst resolveShortLink = async (helpers, link) => {\n  let current = link;\n  for (let hop = 0; hop < 5; hop++) {\n    let host;\n    try { host = new URL(current).hostname; } catch (e) { return { url: current }; }\n    if (!SHORTENERS.test(host)) return { url: current };\n    try {\n      const res = await request(helpers, { url: current, disableFollowRedirect: true, ignoreHttpStatusErrors: true, returnFullResponse: true, json: false });\n      const loc = res.headers && (res.headers.location || res.headers.Location);\n      if (!loc) return { url: current, note: `Short link did not redirect (status ${res.statusCode})` };\n      current = new URL(loc, current).toString();\n    } catch (e) {\n      return { url: current, note: `Short link lookup failed: ${e.message}` };\n    }\n  }\n  return { url: current };\n};\n\n// Finds the schema.org JobPosting block, which may be nested in @graph or a list\nconst findJobPosting = (html) => {\n  for (const m of String(html).matchAll(/<script[^>]*type=[\"']application\\/ld\\+json[\"'][^>]*>([\\s\\S]*?)<\\/script>/gi)) {\n    let data;\n    try { data = JSON.parse(m[1].trim()); } catch (e) { continue; }\n    const stack = [data];\n    while (stack.length) {\n      const d = stack.pop();\n      if (!d || typeof d !== 'object') continue;\n      if (Array.isArray(d)) { stack.push(...d); continue; }\n      const type = [].concat(d['@type'] || []);\n      if (type.includes('JobPosting')) return d;\n      if (d['@graph']) stack.push(d['@graph']);\n    }\n  }\n  return null;\n};\n\nconst placeOf = (address) => {\n  const a = address || {};\n  return [a.addressLocality, a.addressRegion].filter(Boolean).join(', ');\n};\nconst salaryOf = (base) => {\n  const v = base && (base.value || base);\n  if (!v || typeof v !== 'object') return '';\n  const min = v.minValue ?? v.value;\n  const max = v.maxValue;\n  if (min == null) return '';\n  const unit = String(v.unitText || base.unitText || '').toLowerCase();\n  return `${min}${max != null && max !== min ? '-' + max : ''}${unit ? ' / ' + unit : ''}`;\n};\n\nconst CLOSED = /(job|position|posting|opening|requisition|vacancy)[^.<]{0,60}(has been filled|is no longer (available|open|active|accepting)|has (been )?closed|has expired)|no longer accepting applications/i;\n\nconst readWorkday = async (helpers, url) => {\n  const u = new URL(url);\n  const tenant = u.hostname.split('.')[0];\n  const parts = u.pathname.split('/').filter(Boolean);\n  if (/^[a-z]{2}-[A-Z]{2}$/.test(parts[0])) parts.shift();   // optional language part, e.g. en-US\n  const jobAt = parts.indexOf('job');\n  if (jobAt < 1) return { note: 'Workday address not recognized' };\n  const site = parts[jobAt - 1];\n  const api = `https://${u.hostname}/wday/cxs/${tenant}/${site}/${parts.slice(jobAt).join('/')}`;\n  let data;\n  try {\n    data = await request(helpers, { url: api, headers: { Accept: 'application/json' }, json: true });\n  } catch (e) {\n    return { note: /404/.test(e.message) ? 'Workday posting not found: it may be closed' : `Workday read failed: ${e.message}` };\n  }\n  const p = (data && data.jobPostingInfo) || {};\n  if (!p.jobDescription) return { note: 'Workday posting had no description' };\n  const details = [\n    p.location && `Location: ${[p.location, ...(p.additionalLocations || [])].join('; ')}`,\n    p.remoteType && `Workplace type: ${p.remoteType}`,\n    p.timeType && `Time type: ${p.timeType}`,\n    p.postedOn && `Posted: ${p.postedOn}`,\n  ].filter(Boolean);\n  return {\n    title: p.title,\n    company: (data.hiringOrganization && data.hiringOrganization.name) || '',\n    location: p.location || '',\n    description: [details.join('\\n'), toText(p.jobDescription)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readBamboo = async (helpers, url) => {\n  const u = new URL(url);\n  const id = (u.pathname.match(/\\/careers\\/(\\d+)/) || [])[1];\n  if (!id) return { note: 'BambooHR address not recognized' };\n  let data;\n  try {\n    data = await request(helpers, { url: `https://${u.hostname}/careers/${id}/detail`, headers: { Accept: 'application/json' }, json: true });\n  } catch (e) {\n    return { note: `BambooHR read failed: ${e.message}` };\n  }\n  const p = (data && data.result && data.result.jobOpening) || {};\n  if (!p.description) return { note: 'BambooHR posting had no description' };\n  const place = placeOf({ addressLocality: p.location && p.location.city, addressRegion: p.location && p.location.state });\n  const details = [\n    place && `Location: ${place}`,\n    p.employmentStatusLabel && `Employment type: ${p.employmentStatusLabel}`,\n    p.compensation && `Compensation: ${p.compensation}`,\n  ].filter(Boolean);\n  return {\n    title: p.jobOpeningName,\n    company: titleCase(u.hostname.split('.')[0]),\n    location: place,\n    description: [details.join('\\n'), toText(p.description)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readGeneric = async (helpers, url) => {\n  let html;\n  try {\n    html = await request(helpers, { url, headers: { Accept: 'text/html' }, json: false });\n  } catch (e) {\n    return { note: `Page fetch failed: ${e.message}` };\n  }\n  const jp = findJobPosting(html);\n  if (!jp) {\n    if (CLOSED.test(text(html))) return { closed: true, note: 'Posting appears to be closed or filled' };\n    return { note: 'Career site not readable automatically: read it in the browser' };\n  }\n  const places = [].concat(jp.jobLocation || []).map((l) => placeOf(l && l.address)).filter(Boolean);\n  const remote = [].concat(jp.jobLocationType || []).some((t) => /telecommute/i.test(t));\n  const details = [\n    places.length && `Location: ${places.join('; ')}`,\n    remote && 'Workplace type: remote',\n    jp.employmentType && `Employment type: ${[].concat(jp.employmentType).join(', ')}`,\n    jp.datePosted && `Posted: ${String(jp.datePosted).slice(0, 10)}`,\n    jp.validThrough && `Apply by: ${String(jp.validThrough).slice(0, 10)}`,\n  ].filter(Boolean);\n  return {\n    title: text(jp.title),\n    company: text(jp.hiringOrganization && (jp.hiringOrganization.name || jp.hiringOrganization)),\n    location: places[0] || '',\n    arrangement: remote ? 'Remote' : '',\n    salary: salaryOf(jp.baseSalary),\n    description: [details.join('\\n'), toText(jp.description)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readPosting = (helpers, url) => {\n  let host = '';\n  try { host = new URL(url).hostname; } catch (e) { return { note: 'Link is not a web address' }; }\n  if (/\\.myworkdayjobs\\.com$/i.test(host)) return readWorkday(helpers, url);\n  if (/\\.bamboohr\\.com$/i.test(host)) return readBamboo(helpers, url);\n  return readGeneric(helpers, url);\n};\n\n// \"Mobile Application Tester - Toronto - Hybrid\" -> title, location, arrangement\nconst splitLabel = (label) => {\n  const parts = label.replace(/^[\\s\\-–—]+/, '').split(/\\s+[-–—]\\s+/).map((s) => s.trim()).filter(Boolean);\n  let arrangement = '';\n  const last = (parts[parts.length - 1] || '').toLowerCase();\n  if (parts.length > 1 && /^(hybrid|remote|on-?site|in[- ]office)$/.test(last)) {\n    parts.pop();\n    arrangement = last === 'hybrid' ? 'Hybrid' : last === 'remote' ? 'Remote' : 'On-site';\n  }\n  let location = parts.length > 1 ? parts.pop() : '';\n  if (location && !location.includes(',') && /^[A-Z][A-Za-z.'\\s-]+$/.test(location) && !/\\b(forces|army|navy|canada)\\b/i.test(location)) {\n    location = `${titleCase(location.toLowerCase())}, ${DEFAULT_PROVINCE}`;\n  }\n  return { title: parts.join(' - '), location, arrangement };\n};\n\nconst linesFromEmail = (e) => {\n  const found = [];\n  const html = e.textHtml || '';\n  // HTML version: the link's visible text is the real address (the href is a click tracker)\n  for (const m of html.matchAll(/<a\\b[^>]*>([\\s\\S]*?)<\\/a>([\\s\\S]*?)<\\/p>/gi)) {\n    const link = text(m[1]);\n    const label = text(m[2]);\n    if (/^https?:\\/\\/\\S+$/i.test(link) && label.replace(/[\\s\\-–—]/g, '')) found.push({ link, label });\n  }\n  // Plain-text version, if the HTML gave nothing\n  if (!found.length) {\n    for (const line of String(e.textPlain || e.text || '').split(/\\r?\\n/)) {\n      const m = line.trim().match(/^(https?:\\/\\/\\S+)\\s+[-–—]\\s+(.+)$/);\n      if (m) found.push({ link: m[1], label: m[2] });\n    }\n  }\n  return found.filter(({ link }) => { try { return !SKIP_HOSTS.test(new URL(link).hostname); } catch (err) { return false; } });\n};\n\nconst out = [];\nconst seen = new Set();\nlet first = true;\n\nfor (const item of $input.all()) {\n  const e = item.json;\n  const meta = e.metadata || {};\n  const emailInfo = {\n    alert_search: 'CBC career services email',\n    email_subject: e.subject || '',\n    email_date: e.date || '',\n    email_message_id: meta['message-id'] || '',\n  };\n  const lines = linesFromEmail(e);\n  if (!lines.length) {\n    out.push({ json: { source: 'cbc', parse_error: 'No job links found in email', ...emailInfo } });\n    continue;\n  }\n\n  for (const { link, label } of lines) {\n    if (!first) await sleep(DELAY_MS);\n    first = false;\n    const fromEmail = splitLabel(label);\n    const resolved = await resolveShortLink(this.helpers, link);\n    const url = canonical(resolved.url);\n    const id = `cbc-${hashId(url)}`;\n    if (seen.has(id)) continue;\n    seen.add(id);\n\n    const page = await readPosting(this.helpers, url);\n    const notes = [resolved.note, page.note].filter(Boolean);\n    out.push({\n      json: {\n        source: 'cbc',\n        job_id: id,\n        url,\n        title: page.title || fromEmail.title,\n        company: page.company || '',\n        location: page.location || fromEmail.location,\n        arrangement: page.arrangement || fromEmail.arrangement,\n        salary: page.salary || '',\n        flags: '',\n        description: page.description || '',\n        description_note: page.description ? '' : notes.join('; '),\n        reject_reason: page.closed ? 'Posting closed or filled' : '',\n        ...emailInfo,\n        status: 'new',\n      },\n    });\n  }\n}\n\nreturn out;\n"
+        "jsCode": "// n8n Code node, mode \"Run Once for All Items\"\n// Input: items from the \"CBC career emails (IMAP)\" trigger, Format \"Simple\".\n// Output: one item per job link in a Canadian Business College career services email.\n//\n// These emails are written by hand, one job per line: \"<link> - <title> - <location>\".\n// The links point to many different career sites, often through tinyurl, so this node\n// follows each link and reads the posting where the site allows it:\n//   - Workday sites (*.myworkdayjobs.com): read through Workday's own job data address\n//   - BambooHR sites (*.bamboohr.com): read through BambooHR's job data address\n//   - any other site: read the standard \"JobPosting\" data block many career sites include\n// A posting that can't be read keeps the title and location from the email and goes to\n// Needs-Input with a note, like the other sources.\n\nconst DEFAULT_PROVINCE = 'ON';   // added to bare city names from the email (\"Stratford\" -> \"Stratford, ON\")\nconst DELAY_MS = 1500;           // pause between postings\nconst UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';\nconst SHORTENERS = /^(tinyurl\\.com|bit\\.ly|lnkd\\.in|ow\\.ly|t\\.co|rebrand\\.ly|shorturl\\.at|cutt\\.ly|is\\.gd|buff\\.ly|tiny\\.cc|rb\\.gy)$/i;\nconst TRACKING = /^(utm_.*|source|src|coref|clickuid|piq_.*|jobsite|idorigine|gh_src|ref|refid|trk.*|lisource)$/i;\nconst SKIP_HOSTS = /(^|\\.)(canadianbusinesscollege\\.com|campuslogin\\.com|cloud\\.microsoft|office\\.com|outlook\\.com)$/i;\n\nconst sleep = (ms) => new Promise((r) => setTimeout(r, ms));\nconst ENT = { nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", middot: '·', ndash: '–', mdash: '—',\n  rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”', hellip: '…', bull: '•', eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç' };\nconst decodeEntities = (s) => String(s || '')\n  .replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(+n))\n  .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)))\n  .replace(/&([a-zA-Z]+);/g, (m, n) => (n in ENT ? ENT[n] : m));\nconst text = (s) => decodeEntities(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\\s+/g, ' ').trim();\nconst toText = (html) => {\n  let h = String(html || '');\n  if (/&lt;\\/?[a-z]/i.test(h) && !/<\\/?[a-z][^>]*>/i.test(h)) h = decodeEntities(h);   // HTML sent as escaped text\n  return decodeEntities(h\n    .replace(/<br\\s*\\/?>/gi, '\\n')\n    .replace(/<li[^>]*>/gi, '\\n- ')\n    .replace(/<\\/(p|li|ul|ol|h\\d|div|tr)>/gi, '\\n')\n    .replace(/<[^>]+>/g, ''))\n    .replace(/[ \\t ]+/g, ' ')\n    .replace(/\\n\\s*\\n\\s*\\n+/g, '\\n\\n')\n    .trim();\n};\nconst hashId = (s) => {\n  let h = 2166136261;\n  for (const ch of s.toLowerCase().replace(/\\s+/g, ' ')) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }\n  return h.toString(36);\n};\nconst titleCase = (s) => s.replace(/\\b\\w/g, (c) => c.toUpperCase());\n\n// Same posting, same address: drop tracking parameters, the #fragment and a trailing slash\nconst canonical = (u) => {\n  try {\n    const url = new URL(u);\n    url.hash = '';\n    for (const k of [...url.searchParams.keys()]) if (TRACKING.test(k)) url.searchParams.delete(k);\n    url.hostname = url.hostname.toLowerCase();\n    return url.toString().replace(/\\/(\\?|$)/, '$1');\n  } catch (e) {\n    return u;\n  }\n};\n\nconst request = (helpers, options) => helpers.httpRequest({\n  method: 'GET',\n  headers: { 'User-Agent': UA, 'Accept-Language': 'en-CA,en;q=0.9', ...(options.headers || {}) },\n  timeout: 20000,\n  ...options,\n});\n\n// Follows tinyurl-style links one hop at a time without loading the final page\nconst resolveShortLink = async (helpers, link) => {\n  let current = link;\n  for (let hop = 0; hop < 5; hop++) {\n    let host;\n    try { host = new URL(current).hostname; } catch (e) { return { url: current }; }\n    if (!SHORTENERS.test(host)) return { url: current };\n    try {\n      const res = await request(helpers, { url: current, disableFollowRedirect: true, ignoreHttpStatusErrors: true, returnFullResponse: true, json: false });\n      const loc = res.headers && (res.headers.location || res.headers.Location);\n      if (!loc) return { url: current, note: `Short link did not redirect (status ${res.statusCode})` };\n      current = new URL(loc, current).toString();\n    } catch (e) {\n      return { url: current, note: `Short link lookup failed: ${e.message}` };\n    }\n  }\n  return { url: current };\n};\n\n// Finds the schema.org JobPosting block, which may be nested in @graph or a list\nconst findJobPosting = (html) => {\n  for (const m of String(html).matchAll(/<script[^>]*type=[\"']application\\/ld\\+json[\"'][^>]*>([\\s\\S]*?)<\\/script>/gi)) {\n    let data;\n    try { data = JSON.parse(m[1].trim()); } catch (e) { continue; }\n    const stack = [data];\n    while (stack.length) {\n      const d = stack.pop();\n      if (!d || typeof d !== 'object') continue;\n      if (Array.isArray(d)) { stack.push(...d); continue; }\n      const type = [].concat(d['@type'] || []);\n      if (type.includes('JobPosting')) return d;\n      if (d['@graph']) stack.push(d['@graph']);\n    }\n  }\n  return null;\n};\n\nconst placeOf = (address) => {\n  const a = address || {};\n  return [a.addressLocality, a.addressRegion].filter(Boolean).join(', ');\n};\nconst salaryOf = (base) => {\n  const v = base && (base.value || base);\n  if (!v || typeof v !== 'object') return '';\n  const min = v.minValue ?? v.value;\n  const max = v.maxValue;\n  if (min == null) return '';\n  const unit = String(v.unitText || base.unitText || '').toLowerCase();\n  return `${min}${max != null && max !== min ? '-' + max : ''}${unit ? ' / ' + unit : ''}`;\n};\n\nconst CLOSED = /(job|position|posting|opening|requisition|vacancy)[^.<]{0,60}(has been filled|is no longer (available|open|active|accepting)|has (been )?closed|has expired)|no longer accepting applications/i;\n\nconst readWorkday = async (helpers, url) => {\n  const u = new URL(url);\n  const tenant = u.hostname.split('.')[0];\n  const parts = u.pathname.split('/').filter(Boolean);\n  if (/^[a-z]{2}-[A-Z]{2}$/.test(parts[0])) parts.shift();   // optional language part, e.g. en-US\n  const jobAt = parts.indexOf('job');\n  if (jobAt < 1) return { note: 'Workday address not recognized' };\n  const site = parts[jobAt - 1];\n  const api = `https://${u.hostname}/wday/cxs/${tenant}/${site}/${parts.slice(jobAt).join('/')}`;\n  let data;\n  try {\n    data = await request(helpers, { url: api, headers: { Accept: 'application/json' }, json: true });\n  } catch (e) {\n    return { note: /404/.test(e.message) ? 'Workday posting not found: it may be closed' : `Workday read failed: ${e.message}` };\n  }\n  const p = (data && data.jobPostingInfo) || {};\n  if (!p.jobDescription) return { note: 'Workday posting had no description' };\n  const details = [\n    p.location && `Location: ${[p.location, ...(p.additionalLocations || [])].join('; ')}`,\n    p.remoteType && `Workplace type: ${p.remoteType}`,\n    p.timeType && `Time type: ${p.timeType}`,\n    p.postedOn && `Posted: ${p.postedOn}`,\n  ].filter(Boolean);\n  return {\n    title: p.title,\n    company: (data.hiringOrganization && data.hiringOrganization.name) || '',\n    location: p.location || '',\n    description: [details.join('\\n'), toText(p.jobDescription)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readBamboo = async (helpers, url) => {\n  const u = new URL(url);\n  const id = (u.pathname.match(/\\/careers\\/(\\d+)/) || [])[1];\n  if (!id) return { note: 'BambooHR address not recognized' };\n  let data;\n  try {\n    data = await request(helpers, { url: `https://${u.hostname}/careers/${id}/detail`, headers: { Accept: 'application/json' }, json: true });\n  } catch (e) {\n    return { note: `BambooHR read failed: ${e.message}` };\n  }\n  const p = (data && data.result && data.result.jobOpening) || {};\n  if (!p.description) return { note: 'BambooHR posting had no description' };\n  const place = placeOf({ addressLocality: p.location && p.location.city, addressRegion: p.location && p.location.state });\n  const details = [\n    place && `Location: ${place}`,\n    p.employmentStatusLabel && `Employment type: ${p.employmentStatusLabel}`,\n    p.compensation && `Compensation: ${p.compensation}`,\n  ].filter(Boolean);\n  return {\n    title: p.jobOpeningName,\n    company: titleCase(u.hostname.split('.')[0]),\n    location: place,\n    description: [details.join('\\n'), toText(p.description)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readGeneric = async (helpers, url) => {\n  let html;\n  try {\n    html = await request(helpers, { url, headers: { Accept: 'text/html' }, json: false });\n  } catch (e) {\n    return { note: `Page fetch failed: ${e.message}` };\n  }\n  const jp = findJobPosting(html);\n  if (!jp) {\n    if (CLOSED.test(text(html))) return { closed: true, note: 'Posting appears to be closed or filled' };\n    return { note: 'Career site not readable automatically: read it in the browser' };\n  }\n  const places = [].concat(jp.jobLocation || []).map((l) => placeOf(l && l.address)).filter(Boolean);\n  const remote = [].concat(jp.jobLocationType || []).some((t) => /telecommute/i.test(t));\n  const details = [\n    places.length && `Location: ${places.join('; ')}`,\n    remote && 'Workplace type: remote',\n    jp.employmentType && `Employment type: ${[].concat(jp.employmentType).join(', ')}`,\n    jp.datePosted && `Posted: ${String(jp.datePosted).slice(0, 10)}`,\n    jp.validThrough && `Apply by: ${String(jp.validThrough).slice(0, 10)}`,\n  ].filter(Boolean);\n  return {\n    title: text(jp.title),\n    company: text(jp.hiringOrganization && (jp.hiringOrganization.name || jp.hiringOrganization)),\n    location: places[0] || '',\n    arrangement: remote ? 'Remote' : '',\n    salary: salaryOf(jp.baseSalary),\n    description: [details.join('\\n'), toText(jp.description)].filter(Boolean).join('\\n\\n'),\n  };\n};\n\nconst readPosting = (helpers, url) => {\n  let host = '';\n  try { host = new URL(url).hostname; } catch (e) { return { note: 'Link is not a web address' }; }\n  if (/\\.myworkdayjobs\\.com$/i.test(host)) return readWorkday(helpers, url);\n  if (/\\.bamboohr\\.com$/i.test(host)) return readBamboo(helpers, url);\n  return readGeneric(helpers, url);\n};\n\n// \"Mobile Application Tester - Toronto - Hybrid\", \"Consultant - Toronto – McDonalds\",\n// \"Developer - Hybrid - Etobicoke\", \"Programmer - IT Build Analyst – Toronto\"\n// The first piece is the title and work-arrangement words can sit anywhere. The other pieces are\n// usually a place and sometimes an employer or a second part of the title, and the text alone can't\n// tell which, so all of them become location candidates. The distance step keeps the first one\n// that the map service confirms is a real town or city.\nconst ARRANGEMENT = /^(hybrid|remote|on-?site|in[- ]office)$/i;\nconst toPlace = (s) => {\n  const p = s.trim();\n  if (p && !p.includes(',') && /^[A-Za-z][A-Za-z.'\\s-]+$/.test(p) && !/\\b(forces|army|navy|canada)\\b/i.test(p)) {\n    return `${titleCase(p.toLowerCase())}, ${DEFAULT_PROVINCE}`;\n  }\n  return p;\n};\nconst splitLabel = (label) => {\n  const parts = label.replace(/^[\\s\\-–—]+/, '').split(/\\s+[-–—]\\s+/).map((s) => s.trim()).filter(Boolean);\n  const title = parts.shift() || '';\n  let arrangement = '';\n  const rest = [];\n  for (const part of parts) {\n    if (ARRANGEMENT.test(part)) arrangement = /hybrid/i.test(part) ? 'Hybrid' : /remote/i.test(part) ? 'Remote' : 'On-site';\n    else rest.push(part);\n  }\n  const candidates = rest.flatMap((part) => part.split(/\\s+or\\s+/i)).map(toPlace).filter(Boolean);\n  return { title, arrangement, location: candidates[0] || '', candidates };\n};\n\nconst linesFromEmail = (e) => {\n  const found = [];\n  const html = e.textHtml || '';\n  // HTML version: the link's visible text is the real address (the href is a click tracker)\n  for (const m of html.matchAll(/<a\\b[^>]*>([\\s\\S]*?)<\\/a>([\\s\\S]*?)<\\/p>/gi)) {\n    const link = text(m[1]);\n    const label = text(m[2]);\n    if (/^https?:\\/\\/\\S+$/i.test(link) && label.replace(/[\\s\\-–—]/g, '')) found.push({ link, label });\n  }\n  // Plain-text version, if the HTML gave nothing\n  if (!found.length) {\n    for (const line of String(e.textPlain || e.text || '').split(/\\r?\\n/)) {\n      const m = line.trim().match(/^(https?:\\/\\/\\S+)\\s+[-–—]\\s+(.+)$/);\n      if (m) found.push({ link: m[1], label: m[2] });\n    }\n  }\n  return found.filter(({ link }) => { try { return !SKIP_HOSTS.test(new URL(link).hostname); } catch (err) { return false; } });\n};\n\nconst out = [];\nconst seen = new Set();\nlet first = true;\n\nfor (const item of $input.all()) {\n  const e = item.json;\n  const meta = e.metadata || {};\n  const emailInfo = {\n    alert_search: 'CBC career services email',\n    email_subject: e.subject || '',\n    email_date: e.date || '',\n    email_message_id: meta['message-id'] || '',\n  };\n  const lines = linesFromEmail(e);\n  if (!lines.length) {\n    out.push({ json: { source: 'cbc', parse_error: 'No job links found in email', ...emailInfo } });\n    continue;\n  }\n\n  for (const { link, label } of lines) {\n    if (!first) await sleep(DELAY_MS);\n    first = false;\n    const fromEmail = splitLabel(label);\n    const resolved = await resolveShortLink(this.helpers, link);\n    const url = canonical(resolved.url);\n    const id = `cbc-${hashId(url)}`;\n    if (seen.has(id)) continue;\n    seen.add(id);\n\n    const page = await readPosting(this.helpers, url);\n    const notes = [resolved.note, page.note].filter(Boolean);\n    out.push({\n      json: {\n        source: 'cbc',\n        job_id: id,\n        url,\n        title: page.title || fromEmail.title,\n        company: page.company || '',\n        location: page.location || fromEmail.location,\n        location_candidates: page.location ? [] : fromEmail.candidates,   // checked by the distance step\n        arrangement: page.arrangement || fromEmail.arrangement,\n        salary: page.salary || '',\n        flags: '',\n        description: page.description || '',\n        description_note: page.description ? '' : notes.join('; '),\n        reject_reason: page.closed ? 'Posting closed or filled' : '',\n        ...emailInfo,\n        status: 'new',\n      },\n    });\n  }\n}\n\nreturn out;"
       },
       "id": "163f4ae8-e341-43ac-8943-2ca39033ab0c",
       "name": "Parse CBC career emails",
@@ -813,6 +813,210 @@
       "position": [
         288,
         1312
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "450e133b-7b89-4dd1-962b-368068e86c50",
+      "name": "Fast rating, one job at a time",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        2300,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Fast rating: every kept job with a description gets a rating from the fast local model.\n// The prompt below is shared: the second-opinion step reuses these same messages.\nconst OLLAMA_URL = 'http://YOUR_IP_HERE:11434';\nconst FAST_MODEL = 'qwen3.5:9b';\nconst FAST_THINK = false;\n\nconst PROFILE = `Replace this with your own profile. The rating step compares every posting against it, so be specific.\n\n## Eligibility\n- Citizenship or work authorization, where you live, any security clearance or background-check notes.\n\n## Experience\n- Total years and kind of experience.\n- One line per relevant role: title, employer, years, and the work that matters for the jobs you want.\n\n## Skills\n- Skills and methods, tools, and any development or technical skills.\n\n## Gaps\n- What you don't have that postings often ask for: certifications, tools, languages, years of a particular kind of experience.\n- This section matters as much as the skills: it decides high versus mid versus low.\n\n## Education\n- Degrees, diplomas and certifications, with completion dates.`;\n\nconst RULES = `You compare a job posting with the candidate described below.\n\nAnswer in this order:\n1. in_target_field: \"yes\" if the job is software or games QA at any level (analyst to director), QA of banking or insurance software, an IT role with a government or public-sector employer, a junior software developer role, or AI training or evaluation work. \"no\" for anything else, including quality work on physical products, food, labs, manufacturing, pharmacy, compliance auditing or business-process quality control, and developer roles above junior level.\n2. requirements_met: the posting's requirements that the profile clearly shows the candidate meets.\n3. must_haves_missing: required items the candidate does not meet. A must-have is anything listed as required, mandatory, must have, minimum or basic qualification, or listed under plain \"Requirements\" or \"Qualifications\" without being called preferred.\n4. assets_missing: items the posting calls nice to have, preferred, a plus, a bonus or an asset, that the candidate does not meet.\n5. rating:\n   - high: no must-haves missing; at most a few assets missing.\n   - mid: one or two must-haves missing, or many assets missing.\n   - low: in the target field, but three or more must-haves missing, or missing a core one (such as professional developer experience for a developer role, or a required certification).\n   - wrong: in_target_field is \"no\".\n6. summary: one or two sentences on the fit, for a person deciding whether to apply.\n\nRules:\n- Only list an item as missing if the posting asks for it. Never list something because the profile does not mention it, and never list a gap from the profile that the posting does not ask for.\n- Never credit the candidate with anything the profile does not say.\n- More experience than the posting asks for meets the requirement. It is not a reason to rate lower.\n- Industry or domain experience (banking, defence, healthcare and so on) is an asset unless the posting clearly says it is required.\n- Use only what the posting and the profile say.\n\nCANDIDATE PROFILE\n${PROFILE}`;\n\nconst SCHEMA = {\n  type: 'object',\n  properties: {\n    in_target_field: { type: 'string', enum: ['yes', 'no'] },\n    requirements_met: { type: 'array', items: { type: 'string' } },\n    must_haves_missing: { type: 'array', items: { type: 'string' } },\n    assets_missing: { type: 'array', items: { type: 'string' } },\n    rating: { type: 'string', enum: ['high', 'mid', 'low', 'wrong'] },\n    summary: { type: 'string' },\n  },\n  required: ['in_target_field', 'requirements_met', 'must_haves_missing', 'assets_missing', 'rating', 'summary'],\n};\n\nconst row = $json;\nconst posting = [\n  `Title: ${row.title}`,\n  `Company: ${row.company}`,\n  `Location: ${row.location || 'not stated'}`,\n  `Work arrangement: ${row.arrangement || 'not stated'}`,\n  `Salary: ${row.salary || 'not stated'}`,\n  '',\n  'Job description:',\n  String(row.description || '').slice(0, 10000),\n].join('\\n');\nconst messages = [{ role: 'system', content: RULES }, { role: 'user', content: posting }];\n\nreturn {\n  json: {\n    ...row,\n    _rating: {\n      url: `${OLLAMA_URL}/api/chat`,\n      schema: SCHEMA,\n      messages,\n      body: { model: FAST_MODEL, think: FAST_THINK, stream: false, format: SCHEMA, options: { temperature: 0, num_ctx: 8192 }, messages },\n    },\n  },\n};\n"
+      },
+      "id": "802e6c5e-cd93-446f-8555-a466851b5040",
+      "name": "Build fast rating request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2540,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json._rating.url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json._rating.body) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "e7729f09-b691-42df-b70f-2b2a06098dd6",
+      "name": "Fast rating (qwen3.5)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2780,
+        960
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Reads the fast rating. High and mid are final; low and wrong get a second opinion.\nconst row = { ...$('Build fast rating request').item.json };\nconst r = row._rating;\nconst res = $json;\nconst addNote = (notes, text) => [notes, text].filter(Boolean).join('; ');\nlet p = null;\nlet error = '';\nif (res.error) error = typeof res.error === 'string' ? res.error : (res.error.message || JSON.stringify(res.error));\nelse { try { p = JSON.parse(res.message.content); } catch (e) { error = `could not read the answer (${e.message})`; } }\n\nif (!p || !p.rating) {\n  // Rating failed: keep the job unrated for a person to look at\n  row.notes = addNote(row.notes, `Rating failed: ${error || 'no rating returned'}`);\n  row._rating = { needs_check: false };\n  return { json: row };\n}\nconst missing = (p.must_haves_missing || []).join(', ');\nif (p.rating === 'high' || p.rating === 'mid') {\n  row.status = p.rating;\n  row.notes = addNote(row.notes, `Fit (${p.rating}): ${p.summary}${missing ? ` Missing: ${missing}.` : ''}`);\n  row._rating = { needs_check: false };\n} else {\n  row._rating = { needs_check: true, url: r.url, schema: r.schema, messages: r.messages, fast: p };\n}\nreturn { json: row };\n"
+      },
+      "id": "8ccca536-6c51-4e7c-a5b4-b1840565c32f",
+      "name": "Read fast rating",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3020,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "6eac6036-88fc-45ba-ad0d-d72508bfca24",
+              "leftValue": "={{ $json._rating.needs_check }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "24269008-a3e8-46e7-82a8-efc500e12bba",
+      "name": "Needs a second opinion?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2540,
+        760
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "61bda42f-52d1-4c3a-a6ca-d94ef319c623",
+      "name": "Second opinion, one job at a time",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        2780,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Second opinion: a thinking model re-rates the jobs the fast model called low or wrong.\nconst SECOND_MODEL = 'qwen3:8b';\nconst SECOND_THINK = true;\n\nconst row = $json;\nconst r = row._rating;\nreturn {\n  json: {\n    ...row,\n    _rating: {\n      ...r,\n      body: {\n        model: SECOND_MODEL, think: SECOND_THINK, stream: false, format: r.schema,\n        options: { temperature: 0, num_ctx: 8192, num_predict: 4096 },   // caps runaway thinking\n        messages: r.messages,\n      },\n    },\n  },\n};\n"
+      },
+      "id": "b1d74e96-3a8a-4d28-bb57-9e1ed0705efe",
+      "name": "Build second opinion request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3020,
+        760
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json._rating.url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json._rating.body) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "7598c631-f4d7-4fa6-8295-3ddfb5b947b6",
+      "name": "Second opinion (qwen3:8b)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3260,
+        760
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Rejects a job only when both models call it low or wrong. Anything else is kept.\nconst row = { ...$('Build second opinion request').item.json };\nconst fast = row._rating.fast;\nconst res = $json;\nconst addNote = (notes, text) => [notes, text].filter(Boolean).join('; ');\nlet p = null;\nlet error = '';\nif (res.error) error = typeof res.error === 'string' ? res.error : (res.error.message || JSON.stringify(res.error));\nelse { try { p = JSON.parse(res.message.content); } catch (e) { error = `could not read the answer (${e.message})`; } }\n\nconst missing = (x) => (x.must_haves_missing || []).join(', ');\nif (!p || !p.rating) {\n  // Second opinion failed: keep the job so a person can decide\n  row.status = fast.rating;\n  row.notes = addNote(row.notes, `Fast rating ${fast.rating}, second opinion failed (${error || 'no rating'}): check this one. ${fast.summary}`);\n} else if (p.rating === 'low' || p.rating === 'wrong') {\n  row.result = 'reject';\n  row.status = p.rating;\n  row.reason = `Rating: ${p.rating} (both models agree)`;\n  row.notes = addNote(row.notes, `${p.summary}${missing(p) ? ` Missing: ${missing(p)}.` : ''}`);\n} else {\n  row.status = p.rating;\n  row.notes = addNote(row.notes, `Fit (${p.rating}, second opinion; fast rating was ${fast.rating}): ${p.summary}${missing(p) ? ` Missing: ${missing(p)}.` : ''}`);\n}\nrow._rating = { needs_check: false };\nreturn { json: row };\n"
+      },
+      "id": "f64a61e3-1244-4f15-b73e-c8da1a86decc",
+      "name": "Read second opinion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3500,
+        760
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Removes the working fields so only the sheet's columns are written.\nreturn $input.all().map((item) => {\n  const { _rating, ...row } = item.json;\n  return { json: row };\n});\n"
+      },
+      "id": "fce5e4d9-fbc9-415c-8b20-264c3ef84eea",
+      "name": "Finish rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3260,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "50f26e0f-d17d-40f0-b44c-e75bedc220ad",
+              "leftValue": "={{ $json.result }}",
+              "rightValue": "reject",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1a5187c-7a63-4935-9321-addf65816e0d",
+      "name": "Route by rating",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        3500,
+        440
       ]
     }
   ],
@@ -938,7 +1142,7 @@
       "main": [
         [
           {
-            "node": "Add to Ready-for-Review tab",
+            "node": "Fast rating, one job at a time",
             "type": "main",
             "index": 0
           }
@@ -1056,6 +1260,155 @@
         [
           {
             "node": "Read all job IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fast rating, one job at a time": {
+      "main": [
+        [
+          {
+            "node": "Needs a second opinion?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build fast rating request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build fast rating request": {
+      "main": [
+        [
+          {
+            "node": "Fast rating (qwen3.5)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fast rating (qwen3.5)": {
+      "main": [
+        [
+          {
+            "node": "Read fast rating",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read fast rating": {
+      "main": [
+        [
+          {
+            "node": "Fast rating, one job at a time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs a second opinion?": {
+      "main": [
+        [
+          {
+            "node": "Second opinion, one job at a time",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Finish rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Second opinion, one job at a time": {
+      "main": [
+        [
+          {
+            "node": "Finish rows",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build second opinion request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build second opinion request": {
+      "main": [
+        [
+          {
+            "node": "Second opinion (qwen3:8b)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Second opinion (qwen3:8b)": {
+      "main": [
+        [
+          {
+            "node": "Read second opinion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read second opinion": {
+      "main": [
+        [
+          {
+            "node": "Second opinion, one job at a time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Finish rows": {
+      "main": [
+        [
+          {
+            "node": "Route by rating",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by rating": {
+      "main": [
+        [
+          {
+            "node": "Add to Rejected tab",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Add to Ready-for-Review tab",
             "type": "main",
             "index": 0
           }

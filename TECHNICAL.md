@@ -6,15 +6,15 @@ How the workflow is built and why. For what it does and how to set it up, see th
 
 | Part | Used for |
 |---|---|
-| **n8n** (self-hosted on my homelab) | Runs the whole intake pipeline: IMAP triggers, a daily schedule, Code nodes and Google Sheets nodes |
-| **Ollama** with `qwen3:8b` (same network) | Answers a fixed checklist about each posting |
+| **n8n** (self-hosted on my homelab) | Runs the whole intake pipeline: IMAP triggers, a daily schedule, Code nodes, loops, HTTP requests and Google Sheets nodes |
+| **Ollama** (same network, 8 GB GPU) | `qwen3:8b` answers a fixed checklist about each posting and gives the second opinion on ratings; `qwen3.5:9b` does the fast rating pass |
 | **OpenStreetMap Nominatim** | Turns job locations into coordinates for the distance check |
 | **Google Sheets** (service account) | The working list: every job lands on a tab and moves between tabs as it's triaged |
 | **Google Drive** | One folder per application, holding the tailored documents |
-| **Claude** (chat, and Claude in Chrome) | The supervised parts: filling in descriptions, rating matches, tailoring applications |
+| **Claude** (chat, and Claude in Chrome) | The supervised parts: filling in descriptions the server can't read, and tailoring applications |
 | **[RatTracer](https://github.com/StandardGrace/job-tracker)** | My own tracker for applications after they're sent |
 
-Nearly all the logic lives in Code nodes (JavaScript), using n8n's built-in `this.helpers.httpRequest` for web calls. That keeps each step's rules readable in one place and easy to change as the search criteria shift.
+Most of the logic lives in Code nodes (JavaScript), using n8n's built-in `this.helpers.httpRequest` for web calls. That keeps each step's rules readable in one place and easy to change as the search criteria shift. The rating step is the exception: its model calls go through plain HTTP Request nodes inside a loop (see below).
 
 ## Design decisions
 
@@ -24,28 +24,65 @@ The job boards already do the searching and send the results by email. Reading t
 
 The trade-off is timing: daily alerts can arrive later than I'd like for applying early. I started with email anyway, and the design leaves room for other intake sources. The Himalayas API and the CBC career services emails were added that way: each source gets its own parser, and all of them feed the same chain.
 
-### Fixed rules plus a narrow model step, not an AI agent
+### Fixed rules plus narrow model steps, not an AI agent
 
 The pipeline runs unattended, so it has to be dependable. An agent that decides its own steps adds flakiness and a black box, and unreliable automation is slower than doing the work by hand. Small local models are also weak at multi-step tool use and at nuanced writing. A large local model tried on resume tailoring was both slow and poor.
 
 So the work is split by what each part is good at:
 
-- **Plain code** does everything that can be written as a rule: parsing, duplicate checks, distance, salary maths, and the final keep/flag/reject decision.
-- **The local model** does one narrow job: read a posting and answer a fixed set of questions. It never decides whether a job is kept.
-- **A larger model with me watching** (Claude in chat) does the judgement calls: rating matches and tailoring applications.
+- **Plain code** does everything that can be written as a rule: parsing, duplicate checks, distance, salary maths, and every keep/flag/reject decision.
+- **Local models** do narrow, well-defined jobs: answer a fixed checklist about a posting, and rate a posting against my profile. Their answers come back as structured JSON, and code decides what happens next.
+- **Claude with me watching** does the work that needs a browser or good writing: reading postings the server can't fetch, and tailoring applications.
 
 ### Keeping the model's answers reliable
 
-The Stage 2 call to Ollama is set up to make a small model as predictable as possible:
+Both model steps are set up to make small models as predictable as possible:
 
-- **`qwen3:8b`** was chosen after trying a few local models; it gave the best results most consistently.
-- **A JSON schema** is passed in Ollama's `format` field, so the reply always parses and every field is one of the allowed values (`yes`/`no`, a fixed list of role types, and so on).
-- **Temperature 0 and thinking off**, for consistent, quick answers.
-- **"main_work" comes first.** The model has to name what the job actually builds, tests or checks (a web app, banking software, pipe manufacturing) before it classifies anything. This catches "Quality Analyst" postings that are really about manufacturing or construction.
-- **Explicit tie-breaks.** A software tester at a roofing or insurance company still counts as a software job. With no description and an ambiguous title, the model answers "yes", so a person checks it instead of it being silently dropped.
-- **Input is capped** at 12,000 characters of description, within an 8,192-token context.
+- **A JSON schema** is passed in Ollama's `format` field, so the reply always parses and every field is one of the allowed values (`yes`/`no`, a fixed list of role types, a fixed list of ratings, and so on).
+- **Temperature 0**, for consistent answers.
+- **Order matters.** In the checklist, the model has to name what the job actually builds, tests or checks (a web app, banking software, pipe manufacturing) before it classifies anything, which catches "Quality Analyst" postings that are really about manufacturing. In the rating, it lists the requirements I meet, the must-haves I'm missing and the assets I'm missing before it picks a rating.
+- **Explicit tie-breaks.** A software tester at a roofing or insurance company still counts as a software job. With no description and an ambiguous title, the checklist answers "yes", so a person checks it instead of it being silently dropped.
+- **Input is capped** at 10,000 to 12,000 characters of description, within an 8,192-token context.
 
-If the call fails, the job isn't lost: it's kept and flagged `model check failed`.
+If a model call fails, the job isn't lost: it's kept with a note or flag explaining what failed.
+
+### Rating matches with two local models
+
+Rating used to be a manual chat session. Moving it into the pipeline meant finding a setup that could be trusted to send jobs to Rejected on its own.
+
+**How it was chosen.** A separate test workflow re-rated 40 jobs I had already rated (10 each of high, mid, low and wrong) with each candidate setup, and counted how often it agreed. What matters most is the keep/reject split: good jobs wrongly thrown out are the costly mistake.
+
+| Setup (final prompt) | Good jobs kept | Poor jobs caught | Seconds per job |
+|---|---|---|---|
+| `qwen3.5:9b`, thinking off | 18 of 20 | 17 of 20 | 16 |
+| `qwen3:8b`, thinking on | 16 of 20 | 17 of 19 | 58 |
+| `gemma4:12b` | 15 of 20 | 16 of 20 | 106 |
+| `qwen3.5:9b`, thinking on | — | — | 187 (about half the answers were cut off) |
+| **`qwen3.5:9b` fast pass, `qwen3:8b` thinking checks its low and wrong calls** | **19 of 20** | **15 of 20** | about 55 |
+
+The combinations were worked out from the same runs, so they compare like for like. The one good job every setup rejected was a backend developer role asking for production ownership and cloud architecture experience.
+
+**Decisions that came out of the tests:**
+
+- **Fast pass, then a second opinion only where it matters.** The fast model is accurate enough for high and mid. Its low and wrong calls, about half of all jobs, get a slower thinking model's opinion, and a job is rejected only when both agree. That trades a couple of extra poor jobs getting through for fewer good ones lost.
+- **The profile has to be specific.** The first round of tests failed jobs for things like "Canadian citizenship not confirmed" and invented qualifications the profile didn't claim. The profile now spells out eligibility (citizenship, clearance history), and has a **Gaps** section listing what I don't have, which decides high versus mid versus low as much as the skills do.
+- **Tighter prompt rules.** Something only counts as missing if the posting asks for it. The model must never credit me with anything the profile doesn't say. More experience than asked is not a reason to mark down. Industry experience is an asset unless the posting says it's required. And must-haves and assets go in separate lists, with a clear definition of each.
+- **The model's own rating, not one worked out in code.** I also tried computing the rating from the number of missing must-haves. It helped some models, but the fast model lists too many minor items as must-haves, so its counted rating lost far more good jobs.
+- **No thinking mode for the fast pass.** `qwen3.5:9b` with thinking on was slow and often ran out of room mid-answer.
+
+**How it runs:**
+
+- **Two passes.** Both models need about 6.5 GB, so they can't share an 8 GB card. The fast pass rates every job first, then the second-opinion pass runs, so Ollama loads each model once per run instead of swapping for every job.
+- **One job at a time, through HTTP Request nodes.** n8n stops any single Code node that runs longer than its task time limit (5 minutes by default). Rating dozens of jobs inside one Code node would hit that, so each job goes through a Loop Over Items node, with the model call in an HTTP Request node and small Code nodes on either side.
+- **Capped thinking.** The second-opinion model has a token limit, because thinking models occasionally run away (one test job took 13 minutes). A cut-off answer counts as a failure, and failures keep the job.
+- **One prompt, two models.** The second-opinion request reuses the fast pass's messages, so the profile and rating rules live in one place.
+
+### Two narrow reject rules
+
+Two rules reject jobs that "flag, don't reject" would otherwise keep, because they were clearly never going to fit:
+
+- **Senior developer titles with no description.** Indeed, Workopolis and Monster postings arrive without descriptions, and the checklist's tie-break keeps any unclear role for a person to check. In practice most of those turned out to be senior, staff or lead developer roles, outside my junior-developer target. With no description, a title that names both a level above junior and a developer role is now rejected. Any title with a QA, test, automation, release, validation or verification word is protected from this rule, and so is any job the checklist placed in a target role type (government IT, for example).
+- **SDET only as a hard requirement.** Postings that merely list test automation or certifications as assets are fine. The checklist asks whether hands-on test automation, or a testing certification, is a must-have; only a "yes" with a description to back it is rejected. Titles containing "SDET" are still rejected by the Stage 1 keyword pass.
 
 ### Flag, don't reject
 
@@ -65,6 +102,8 @@ A list of acceptable towns would need constant upkeep and would miss anywhere no
 - Lookups are **cached** in the workflow's static data, so each place is looked up only once.
 - Requests are spaced at **just over one per second** with an identifying User-Agent, per Nominatim's usage policy.
 - A location that only resolves to a province or country is marked **"too broad to measure"** rather than guessed.
+
+**Location candidates for hand-written emails.** The CBC career services emails are typed by a person, one job per line, and the format varies: "Title - City", "Title - City – Employer", "Title - Hybrid - City", or "Title - Second part of title – City". Text alone can't tell a city from a company name, so every piece after the title becomes a location candidate (and "Toronto or London" becomes two). The distance step geocodes the candidates in order and uses the first one Nominatim classifies as a real place (city, town, village, suburb and so on), which also becomes the job's location in the sheet. Work-arrangement words are recognized wherever they appear in the line.
 
 ### Stable job IDs and two layers of duplicate checking
 
@@ -89,22 +128,27 @@ Duplicates are caught at three points: within a single run, against every ID alr
 | CBC career services | Read from the employer's career site: Workday and BambooHR through their own job data addresses, and other sites through the standard schema.org `JobPosting` block many career pages include. Postings that say they're closed or filled are rejected automatically |
 | Himalayas | Included in the API response |
 
+I also tested finding Indeed postings on the employers' own career sites through a search engine. Only 1 to 4 of 13 could be found, since staffing agencies and small companies rarely have their own listings, so the no-description title rule turned out to be the better fix.
+
 ### Failures stay visible
 
 Nothing fails silently:
 
 - A parser that finds no job cards (usually a changed email template) writes a row with a `Parse error` reason instead of returning nothing.
-- Geocoding, description and model failures are written to the row's `notes` column and flagged.
+- Geocoding, description, checklist and rating failures are written to the row's `notes` column, and the job is kept.
+- Every rejected job carries a reason, including which rule or rating rejected it.
 - The Himalayas step only stops the run if requests fail and no jobs come back at all.
 
 ### Sheet details
 
-- Rows are appended with automatic column mapping, so the Code node's output field names are the column headers.
+- Rows are appended with automatic column mapping, so the Code node's output field names are the column headers. The rating step strips its working fields before writing.
 - Indeed, Workopolis and Monster links are very long, so they're written as `=HYPERLINK(...)` formulas with short link text.
 - Descriptions are trimmed to 45,000 characters to stay under Google Sheets' 50,000-character cell limit.
 
 ## Known limitations and next steps
 
 - **Alert timing.** Email alerts can arrive later than ideal for applying early.
-- **Manual triage.** Rating matches and filling in Needs-Input descriptions still take a supervised session. Bringing more AI into the initial pipeline is the main candidate for improvement.
+- **Small test set.** The rating setup was chosen on 40 jobs. The Rejected tab's reasons are there so mistakes can be spotted and the prompt or profile adjusted.
+- **The profile needs upkeep.** Ratings are only as good as the profile; new skills, certifications or experience need adding as they happen.
+- **Needs-Input still takes a supervised session,** both to read the postings and to rate them.
 - **Template drift.** Each email parser depends on that board's current email layout, so a redesign means updating the parser.
