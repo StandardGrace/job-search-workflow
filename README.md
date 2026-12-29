@@ -48,6 +48,8 @@ The workflow is in [`automated-jobsearch-email-intake.json`](automated-jobsearch
 
 Each email source has its own mailbox folder, filled by mail rules. Each IMAP trigger reads only unread messages.
 
+A second, small workflow, [`restart-email-intake.json`](restart-email-intake.json), switches the intake workflow off and back on every six hours through n8n's API. That brings the IMAP triggers back if a dropped connection has switched them off, and they then pick up any unread mail that arrived in the meantime. See [TECHNICAL.md](TECHNICAL.md#keeping-the-email-triggers-running) for why it's needed.
+
 ### Pipeline steps
 
 Every source has its own parser, and all of them feed the same chain:
@@ -140,6 +142,7 @@ You'll need:
 - **Ollama**, reachable from n8n, with `qwen3:8b` and `qwen3.5:9b` pulled (`ollama pull qwen3:8b`, `ollama pull qwen3.5:9b`). Each needs about 6.5 GB of GPU memory; they run one at a time, so an 8 GB card is enough.
 - **An IMAP mailbox** with one folder per alert source. The workflow expects `LinkedIn/LinkedIn Alerts`, `Indeed/Indeed Alerts`, `Workopolis/Workopolis Alerts`, `Monster/Monster Alerts` and `CBC/CBC Alerts`. Rename them in the IMAP nodes to match yours.
 - **A Google service account** with access to your spreadsheet (share the sheet with the service account's email address).
+- **An n8n API key** for the restart workflow (**Settings → n8n API**). Choose **Custom** scopes and grant only `workflow:activate` and `workflow:deactivate`. The key only ever travels inside the n8n container, to `localhost`, so it can be set never to expire; an expired key would make the restarts fail silently.
 - **A Google Sheet** with the tabs `Ready-for-Review`, `Needs-Input`, `Reviewed`, `Completed` and `Rejected`, each with this header row:
 
   ```
@@ -173,7 +176,11 @@ Then:
    | Fetch Himalayas jobs | `QUERIES` | Search terms for remote jobs |
    | Skip jobs already seen | `PARSERS` | Names of the parser nodes (update it if you rename one) |
 
-5. Activate the workflow.
+5. Activate the workflow, and note its ID (the last part of its address in the n8n editor, after `/workflow/`).
+6. Import `restart-email-intake.json` as a second workflow. In both HTTP Request nodes:
+   - replace `YOUR_WORKFLOW_ID` in the address with the intake workflow's ID (and change port `5678` if your n8n uses another);
+   - under **Credential for Header Auth**, create a Header Auth credential with **Name** `X-N8N-API-KEY` and **Value** your API key (select the same credential in the second node).
+7. Run the restart workflow once by hand, check that the intake workflow is still active afterwards, then activate the restart workflow. It runs at 0:15, 6:15, 12:15 and 18:15, clear of the 7:00 Himalayas run.
 
 ## Notes and limits
 
@@ -182,7 +189,8 @@ Then:
 - **Bot protection.** Indeed, Workopolis and Monster pages aren't fetched by the server; those descriptions are filled in by hand (or with a supervised browser session).
 - **Nominatim** asks for at most one request per second and an identifying User-Agent; the workflow does both and caches every place it looks up.
 - **Himalayas** asks that applications go through their `applicationLink` and that they're credited with a link back; the `url` column does both.
-- **Email templates change.** If a parser stops finding job cards, it writes a row with a `Parse error` reason instead of failing silently.
+- **Email templates change.** If a parser stops finding job cards, it writes a row with a `Parse error` reason instead of failing silently. Monster and Indeed both changed their alert emails in December 2026; their parsers now read both the old and the new layouts.
+- **IMAP triggers can switch themselves off.** A dropped connection, followed by a failed reconnect (for example during a DNS outage), leaves n8n's IMAP triggers off until the workflow is restarted. The restart workflow limits that to at most six hours.
 
 ## Where it could go next
 
