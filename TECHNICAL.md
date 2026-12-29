@@ -6,7 +6,7 @@ How the workflow is built and why. For what it does and how to set it up, see th
 
 | Part | Used for |
 |---|---|
-| **n8n** (self-hosted on my homelab) | Runs the whole intake pipeline: IMAP triggers, a daily schedule, Code nodes, loops, HTTP requests and Google Sheets nodes |
+| **n8n** (self-hosted on my homelab) | Runs the whole intake pipeline: IMAP triggers, a daily schedule, Code nodes, loops, HTTP requests and Google Sheets nodes. Its own API is used by a small second workflow that restarts the intake workflow every six hours |
 | **Ollama** (same network, 8 GB GPU) | `qwen3:8b` answers a fixed checklist about each posting and gives the second opinion on ratings; `qwen3.5:9b` does the fast rating pass |
 | **OpenStreetMap Nominatim** | Turns job locations into coordinates for the distance check |
 | **Google Sheets** (service account) | The working list: every job lands on a tab and moves between tabs as it's triaged |
@@ -23,6 +23,32 @@ Most of the logic lives in Code nodes (JavaScript), using n8n's built-in `this.h
 The job boards already do the searching and send the results by email. Reading those emails means no scraping of the boards' search pages, no accounts at risk of being blocked, and no fighting their bot protection.
 
 The trade-off is timing: daily alerts can arrive later than I'd like for applying early. I started with email anyway, and the design leaves room for other intake sources. The Himalayas API and the CBC career services emails were added that way: each source gets its own parser, and all of them feed the same chain.
+
+### Keeping the email triggers running
+
+**What went wrong.** In late December 2026 the email intake stopped for days while the 7:00 Himalayas run kept working. Unread alerts piled up in every folder. The n8n container's log showed what happened:
+
+1. All five IMAP triggers lost their connection at once (`IMAP connection closed unexpectedly`).
+2. n8n deactivated each failed trigger and tried to start it again.
+3. That one restart failed, because the server couldn't look up Gmail's address at that moment (`getaddrinfo EAI_AGAIN imap.gmail.com`, a temporary DNS failure).
+4. The triggers then stayed off until I switched the workflow off and on by hand.
+
+The IMAP nodes' **Force Reconnect** option (set to 60 minutes) didn't help, because it only reconnects a trigger that is still running, and these had been switched off. The schedule trigger was unaffected because it holds no connection open; every run starts fresh.
+
+**Options considered.**
+
+| Option | For | Against |
+|---|---|---|
+| Replace the IMAP triggers with a schedule plus Gmail nodes that read unread mail in each label | No connection held open; an email could be marked read only after it's processed | Needs a Gmail OAuth2 credential and Google Cloud setup. Google only accepts `https://` or `localhost` redirect addresses, and logins for OAuth apps left in "Testing" mode expire after 7 days |
+| **Keep the IMAP triggers and restart the workflow on a schedule through n8n's API** | Uses the existing IMAP login; the only new thing is an n8n API key; switching the workflow off and on is exactly what fixed it by hand | A trigger that dies can stay off until the next restart; emails are still marked read when fetched |
+
+**Decision.** The restart workflow. A delay of a few hours is fine for job alerts; what isn't fine is days of silence that only show up as a full inbox. It runs every six hours, at a quarter past, so it never lands on the 7:00 Himalayas run: switch the intake workflow off, wait 10 seconds, switch it back on. Turning a workflow back on makes the IMAP triggers connect fresh and look at the unread mail, so anything that arrived while they were down is processed then.
+
+**Details.**
+
+- The API key is scoped to `workflow:activate` and `workflow:deactivate` only, and is sent only to `localhost`, inside the n8n container.
+- It never expires on purpose: an expired key would bring back the silent failure this is meant to fix.
+- If a restart itself fails (say, during another network outage), the intake stays off until the next one, at most six hours later.
 
 ### Fixed rules plus narrow model steps, not an AI agent
 
@@ -112,8 +138,8 @@ The same job often shows up in several alert emails, sometimes from different bo
 | Source | ID built from |
 |---|---|
 | LinkedIn | The job number in the link |
-| Indeed and Workopolis | A hash of title, company and location. Workopolis runs on Indeed, so both use the same hash and a job arriving from both is caught |
-| Monster | The real posting ID, decoded from the base64 data inside Monster's click-tracking link |
+| Indeed and Workopolis | A hash of title, company and location. Workopolis runs on Indeed, so both use the same hash and a job arriving from both is caught. Indeed's one-job match emails use the same hash, so they match the digest emails too |
+| Monster | The real posting ID, decoded from the base64 data inside Monster's click-tracking link (old and current tracker addresses) |
 | CBC career services | A hash of the posting's address, after following short links (tinyurl and similar) and removing tracking parameters |
 | Himalayas | The company and job slugs from the posting address |
 
@@ -130,6 +156,15 @@ Duplicates are caught at three points: within a single run, against every ID alr
 
 I also tested finding Indeed postings on the employers' own career sites through a search engine. Only 1 to 4 of 13 could be found, since staffing agencies and small companies rarely have their own listings, so the no-description title rule turned out to be the better fix.
 
+### Email layouts change
+
+Every email parser depends on how that board lays out its alerts, and boards redesign them without notice. In December 2026 two did:
+
+- **Monster** moved its click tracker from `click.mg.monster.com` to `trk.mg.alerts-monster.com`, wrapped each job card in one big link with the title link inside it, and replaced the company and location `<span>`s with `<strong>Company</strong><br />Location`. The old parser found no job cards at all. The parser now reads each 18px title link's opening tag on its own (so the outer link can't hide it), accepts both tracker addresses, and reads company and location from either layout.
+- **Indeed** started sending one-job match emails (subject "Title @ Company"). The title is a `dm-title` link through `cts.indeed.com`, followed by "Company · Location", the pay, and job-detail tags such as Full-time and Remote. The parser keeps its digest-email code unchanged and falls back to this layout only when none of the old title links are found. The work-arrangement tag fills the arrangement column and the other tags go in flags. The short, cut-off description preview in these emails is left out on purpose, so the job still goes to Needs-Input instead of being rated on part of a description.
+
+How these were fixed: each parser was run outside n8n against the real emails that failed, the cause was found from the HTML, and the fixed parser was checked against the same emails before going back into the workflow (25 of 25 Monster jobs, the Indeed job with all its fields). An email from another board run through each parser still gives the "No job cards found" error, so the safety net still works.
+
 ### Failures stay visible
 
 Nothing fails silently:
@@ -138,6 +173,8 @@ Nothing fails silently:
 - Geocoding, description, checklist and rating failures are written to the row's `notes` column, and the job is kept.
 - Every rejected job carries a reason, including which rule or rating rejected it.
 - The Himalayas step only stops the run if requests fail and no jobs come back at all.
+
+The one failure that used to be silent was an IMAP trigger switching itself off: nothing runs, so nothing is written. The six-hourly restart (see [Keeping the email triggers running](#keeping-the-email-triggers-running)) caps that gap at six hours.
 
 ### Sheet details
 
@@ -151,4 +188,6 @@ Nothing fails silently:
 - **Small test set.** The rating setup was chosen on 40 jobs. The Rejected tab's reasons are there so mistakes can be spotted and the prompt or profile adjusted.
 - **The profile needs upkeep.** Ratings are only as good as the profile; new skills, certifications or experience need adding as they happen.
 - **Needs-Input still takes a supervised session,** both to read the postings and to rate them.
-- **Template drift.** Each email parser depends on that board's current email layout, so a redesign means updating the parser.
+- **Template drift.** Each email parser depends on that board's current email layout, so a redesign means updating the parser (see [Email layouts change](#email-layouts-change)).
+- **Up to six hours of delay** when the IMAP triggers drop, until the next scheduled restart.
+- **Emails are marked read when fetched,** not after they're processed, so a run that fails partway can leave an email read but not fully processed. Polling Gmail directly would fix this, at the cost of the OAuth setup described above.
